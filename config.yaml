@@ -1,53 +1,67 @@
 name: "PIMA Alarms"
-version: "2026.09.02"
+version: "2026.12.06"
+breaking_versions:
+  - "2026.12.06"
 slug: "pima"
 description: "Interface para PIMA Hunter Pro alarms."
 url: "https://github.com/carferrer/pima-cfm"
 image: "ghcr.io/carferrer/pima-cfm"
-image_tag: "latest"
 arch:
   - aarch64
   - amd64
 ports:
-  7777/tcp: 7777
+  7777/tcp: null
 ports_description:
-  7777/tcp: Web interface
+  7777/tcp: Optional HTTPS API (disabled by default)
 startup: "application"
 boot: "auto"
 map:
-  - "config:rw"
   - "ssl:ro"
+uart: true
 discovery:
   - "mqtt"
 services:
   - "mqtt:want"
-auto_uart: true
-uart: true
 environment:
   OPTIONS_FILE: "/data/options.json"
 options:
-  log_level: "INFO"
+  log_level: "WARNING"
   login: null
   zones: "32"
   mqtt_discovery_max_zone: 8
   mqtt_host: "core-mosquitto"
-  key: null
-  port: null
+  mqtt_port: 8883
+  mqtt_tls: true
+  allow_insecure_mqtt: false
+  allow_remote_disarm: false
+  http_enabled: false
+  http_host: "127.0.0.1"
+  port: 7777
 schema:
   log_level: "list(CRITICAL|ERROR|WARNING|INFO|DEBUG)?"
-  login: "match([0-9]{4,6})"
+  login: "password"
   zones: "list(32|96|144)?"
   mqtt_discovery_max_zone: "int(0,144)"
   mqtt_host: "str?"
   mqtt_port: "port?"
   mqtt_topic: "str?"
   mqtt_user: "str?"
-  mqtt_pass: "str?"
+  mqtt_pass: "password?"
   mqtt_client_id: "str?"
+  mqtt_discovery_prefix: "str?"
+  mqtt_tls: "bool?"
+  mqtt_ca: "str?"
+  mqtt_cert: "str?"
+  mqtt_key: "str?"
+  allow_insecure_mqtt: "bool?"
+  allow_remote_disarm: "bool?"
+  command_code: "password?"
+  http_enabled: "bool?"
+  http_host: "str?"
   ssl_cert: "str?"
   ssl_key: "str?"
   serialport: "str?"
   pima_host: "str?"
   pima_port: "port?"
-  key: "str"
-  port: "port"
+  key: "password?"
+  port: "port?"

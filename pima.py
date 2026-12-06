@@ -24,14 +24,12 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 
 __author__ = 'droreiger@gmail.com (Dror Eiger)'
 
-import collections
 import crcmod
 import enum
-import io
 import logging
+import re
 import serial
 import socket
-import termios
 import time
 import typing
 
@@ -57,7 +55,7 @@ class Arm(enum.Enum):
 Status = typing.NewType('Status', typing.Dict[str, typing.Any])
 Partitions = typing.NewType('Partitions', typing.Set[int])
 Zones = typing.NewType('Partitions', typing.Set[int])
-Outputs = typing.NewType('Partitions', typing.Set[int])
+Outputs = typing.NewType('Outputs', typing.Set[int])
 
 
 class Alarm(object):
@@ -136,20 +134,25 @@ class Alarm(object):
                serialport: str = None,
                ipaddr: str = None,
                ipport: int = None) -> None:
+    self._channel = None
+    self._socket = None
+    self._io_timeout = 2.0
+    if zones not in self._ZONES_TO_MODULE_ID:
+      raise Error('Unsupported zone count.')
     if serialport is not None:
       try:
         self._channel = serial.Serial(port=serialport,
                                       baudrate=2400,
                                       bytesize=serial.EIGHTBITS,
                                       parity=serial.PARITY_NONE,
-                                      timeout=1)
-      except (termios.error, serial.serialutil.SerialException) as e:
+                                      timeout=1, write_timeout=self._io_timeout)
+      except (OSError, serial.SerialException) as e:
         self._channel = None
         raise Error('Failed to connect to serial port.') from e
     else:
       try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.connect((ipaddr, ipport))
+        sock = socket.create_connection((ipaddr, ipport), timeout=self._io_timeout)
+        self._socket = sock
         self._channel = socket.SocketIO(sock, 'rwb')
       except (socket.error, socket.gaierror) as e:
         self._channel = None
@@ -168,6 +171,8 @@ class Alarm(object):
     self._close()
 
   def login(self, code: str) -> Status:
+    if not isinstance(code, str) or not re.fullmatch(r'[0-9]{4,6}', code):
+      raise Error('Invalid installer code format.')
     data = bytes([int(digit) for digit in code]).ljust(6, b'\xff')
     self._read_message()
     self._send_message(self._Message.WRITE, self._Channel.LOGIN, data=data)
@@ -200,7 +205,7 @@ class Alarm(object):
             logging.debug('Invalid message type, retrying...')
             time.sleep(1)
             continue
-          raise Error('Invalid message {}.'.format(self._make_hex(response[2:3])))
+          raise Error('Invalid message type.')
 
         if response[3:4] == self._Channel.IDLE.value:
           return data
@@ -210,17 +215,21 @@ class Alarm(object):
             logging.debug('Invalid status channel, retrying...')
             time.sleep(1)
             continue
-          raise Error('Invalid status {}.'.format(self._make_hex(response[3:4])))
+          raise Error('Invalid status channel.')
 
         if response[4:7] != b'\x02\x00\x00':
           if attempt < max_retries - 1:
             logging.debug('Invalid address, retrying...')
             time.sleep(1)
             continue
-          raise Error('Invalid address {}.'.format(self._make_hex(response[4:7])))
+          raise Error('Invalid status address.')
 
-        # Rest of the processing remains the same
-        zone_bytes = range(7, len(response), self._ZONES_TO_ZONE_BYTES[self._zones])[:5]
+        # Four zone blocks, 16 partitions, 6 discrete faults, 17 grouped
+        # fault bytes, 4 account bytes and one flags byte.
+        stride = self._ZONES_TO_ZONE_BYTES[self._zones]
+        if len(response) < 7 + 4 * stride + 16 + 6 + 17 + 4 + 1:
+          raise Error('Truncated status frame.')
+        zone_bytes = range(7, 7 + 5 * stride, stride)
         zone_data = [response[i:i + self._zones // 8] for i in zone_bytes[:-1]]
         data['open zones'] = self._parse_bytes(zone_data[0])
         data['alarmed zones'] = self._parse_bytes(zone_data[1])
@@ -230,7 +239,10 @@ class Alarm(object):
         index = zone_bytes[-1]
         data['partitions'] = {}
         for partition, value in enumerate(response[index:index + 16], 1):
-          data['partitions'][partition] = Arm(bytes([value])).name.lower()
+          try:
+            data['partitions'][partition] = Arm(bytes([value])).name.lower()
+          except ValueError:
+            raise Error('Invalid partition state.') from None
 
         index += 16
         failures = self._parse_bytes(response[index:index + 6])
@@ -272,6 +284,9 @@ class Alarm(object):
 
   def arm(self, mode: Arm, partitions: Partitions) -> Status:
     """Arms (or disarms) the provided alarm partitions."""
+    if not isinstance(mode, Arm) or not partitions or any(
+        type(p) is not int or not 1 <= p <= 16 for p in partitions):
+      raise Error('Invalid mode or partitions.')
     self._read_message()
     address = sum(1 << (p - 1) for p in partitions).to_bytes(2, byteorder='little')
     self._send_message(self._Message.OPEN if mode == Arm.DISARM else self._Message.CLOSE,
@@ -289,12 +304,12 @@ class Alarm(object):
       response = self._read_message()
       self._send_message(self._Message.STATUS, self._Channel.IDLE)
     if not response:
-      return Outputs()
-    if response[3:4] != self._Channel.ZONES.value:
-      raise Error('Invalid outputs response {}.'.format(self._make_hex(response)))
+      raise Error('Missing zone response.')
+    if len(response) < 8 or response[3:4] != self._Channel.ZONES.value:
+      raise Error('Invalid zone response.')
     if response[4:7] != b'\x02\xff\xff':
-      raise Error('Invalid address {}.'.format(self._make_hex(response[4:7])))
-    return Zones(self._parse_bytes(response[7:-1]))
+      raise Error('Invalid zone address.')
+    return Zones(self._parse_bytes(response[7:]))
 
   def get_outputs(self) -> Outputs:
     """Gets the currently alarming outputs."""
@@ -305,15 +320,26 @@ class Alarm(object):
       response = self._read_message()
       self._send_message(self._Message.STATUS, self._Channel.IDLE)
     if not response:
-      return Outputs()
-    if response[2:3] != b'\x05' and response[3:4] != self._Channel.OUTPUTS.value:
-      raise Error('Invalid outputs response {}.'.format(self._make_hex(response)))
+      raise Error('Missing output response.')
+    if len(response) < 8 or response[2:3] != b'\x05' or response[3:4] != self._Channel.OUTPUTS.value:
+      raise Error('Invalid output response.')
     if response[4:7] != b'\x02\x00\x00':
-      raise Error('Invalid address {}.'.format(self._make_hex(response[4:7])))
+      raise Error('Invalid output address.')
     return Outputs(self._parse_bytes(response[7:], one_based=False))
 
   def get_parameters(self) -> Status:
     raise NotImplementedError("No support yet for parameters.")
+
+  def _read_exact(self, size: int, deadline: float) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+      if time.monotonic() >= deadline:
+        raise Error('Frame read deadline exceeded.')
+      chunk = self._channel.read(size - len(data))
+      if not chunk:
+        raise Error('Channel closed or read timed out.')
+      data.extend(chunk)
+    return bytes(data)
 
   def _read_message(self, max_retries=3, retry_delay=0.5) -> bytes:
     """Read a message from the channel with retries.
@@ -332,15 +358,11 @@ class Alarm(object):
     last_error = None
     for attempt in range(max_retries):
       try:
-        data = None
-        while not data:
-          data = self._channel.read(1)
-          if not data and attempt < max_retries - 1:
-            time.sleep(retry_delay)
-            continue
-
-        length = ord(data)
-        data = bytes([length]) + self._channel.read(length + 2)
+        deadline = time.monotonic() + self._io_timeout
+        length = self._read_exact(1, deadline)[0]
+        if length < 4:
+          raise Error('Invalid frame length.')
+        data = bytes([length]) + self._read_exact(length + 2, deadline)
 
         # Check for garbage data
         if data == bytes([length]) * len(data):
@@ -354,10 +376,9 @@ class Alarm(object):
           if attempt < max_retries - 1:
             time.sleep(retry_delay)
             continue
-          raise Error('Not enough data in channel: {} should have {} bytes.'.format(
-              self._make_hex(data), length + 3))
+          raise Error('Incomplete frame.')
 
-        logging.debug('>>> ' + self._make_hex(data))
+        logging.debug('Received frame (%d bytes).', len(data))
         data, crc = data[:-2], int.from_bytes(data[-2:], byteorder='big')
 
         # Validate CRC
@@ -365,20 +386,21 @@ class Alarm(object):
           if attempt < max_retries - 1:
             time.sleep(retry_delay)
             continue
-          raise Error('Invalid input on channel, CRC for {} is {}, not {}!'.format(
-              self._make_hex(data), self._crc(data), crc))
+          raise Error('Invalid frame checksum.')
 
         # Validate module ID
         if self._module_id != data[1:2]:
           if attempt < max_retries - 1:
             time.sleep(retry_delay)
             continue
-          raise Error('Invalid module ID. Expected {}, got {}'.format(
-              self._make_hex(self._module_id), self._make_hex(data[1:2])))
+          raise Error('Invalid module ID.')
 
         return data
 
-      except (GarbageInputError, Error) as e:
+      except (Error, OSError, serial.SerialException) as e:
+        # Do not expose received bytes or transport exception details in logs.
+        if not isinstance(e, Error):
+          e = Error('Channel read failed.')
         last_error = e
         if attempt < max_retries - 1:
           logging.debug('Attempt %d failed: %s. Retrying...', attempt + 1, str(e))
@@ -397,8 +419,14 @@ class Alarm(object):
         (self._module_id, message.value, channel.value, bytes([len(address)]), address, data))
     output = bytes([len(output)]) + output
     output += self._crc(output).to_bytes(2, byteorder='big')
-    logging.debug('<<< ' + self._make_hex(output))
-    self._channel.write(output)
+    logging.debug('Sending frame (%d bytes).', len(output))
+    try:
+      if self._socket is not None:
+        self._socket.sendall(output)
+      elif self._channel.write(output) != len(output):
+        raise Error('Incomplete channel write.')
+    except (OSError, serial.SerialException):
+      raise Error('Channel write failed.') from None
     if message != self._Message.STATUS:
       time.sleep(1)
 
@@ -413,6 +441,9 @@ class Alarm(object):
     return ' '.join('%02x' % d for d in data)
 
   def _close(self) -> None:
-    if self._channel:
+    if getattr(self, '_channel', None):
       self._channel.close()
       self._channel = None
+    if getattr(self, '_socket', None):
+      self._socket.close()
+      self._socket = None

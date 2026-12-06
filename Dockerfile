@@ -1,21 +1,21 @@
-FROM python:3.13
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /build
+COPY requirements.txt ./
+RUN python -m pip install --no-cache-dir setuptools==80.9.0 wheel==0.45.1 \
+    && python -m pip install --no-cache-dir --no-build-isolation --require-hashes \
+       --target=/dependencies -r requirements.txt
 
-ARG BUILD_VERSION=latest
+FROM python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+ARG BUILD_VERSION=2026.12.06
 LABEL io.hass.version="$BUILD_VERSION" io.hass.type="addon" io.hass.arch="aarch64|amd64"
-
-COPY . /app
+RUN groupadd --system pima && useradd --system --gid pima --no-create-home pima
+COPY --from=dependencies /dependencies /opt/python
+ENV PYTHONPATH=/opt/python PYTHONDONTWRITEBYTECODE=1 OPTIONS_FILE=/data/options.json
 WORKDIR /app
-
-RUN dpkg --add-architecture i386 && apt-get update && apt-get install -y --no-install-recommends jq
-RUN python -m pip install --upgrade setuptools
-RUN pip install --no-cache-dir -r requirements.txt
-RUN python setup.py install
-
-ENV PLATFORM=docker
-
-ENV OPTIONS_FILE=/data/options.json
-
-COPY run.sh /
-RUN chmod a+x /run.sh
-
-CMD [ "/run.sh" ]
+COPY pima.py pima_config.py pima_server.py ./
+COPY --chmod=755 run.sh /run.sh
+# Bootstrap reads Supervisor's root-owned options and TLS keys; main() drops
+# UID/GID and keeps only the configured serial device group before opening I/O.
+CMD ["/run.sh"]
