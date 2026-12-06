@@ -1,0 +1,7 @@
+**
+!Dockerfile
+!requirements.txt
+!pima.py
+!pima_config.py
+!pima_server.py
+!run.sh

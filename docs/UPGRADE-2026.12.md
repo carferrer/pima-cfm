@@ -1,0 +1,69 @@
+# Upgrade to 2026.12.06 (manual migration required)
+
+This is a breaking security update. Preparing or merging this PR does not modify
+the running Home Assistant installation. Do not publish/install a release until
+the migration and a maintenance window have been reviewed. The add-on declares
+`breaking_versions` so Supervisor can identify the configuration change.
+
+1. Make a private backup of the current add-on configuration and record the
+   installed image version. Do not commit the backup. Ensure the physical alarm
+   remains operable from its keypad throughout testing.
+2. Create dedicated broker credentials and topic ACLs as described in SECURITY.md.
+   Set `mqtt_user`, `mqtt_pass`, `mqtt_tls: true`, `mqtt_port: 8883` and the broker
+   CA path in `mqtt_ca` when using a private CA. Client certificates are optional
+   (`mqtt_cert` plus `mqtt_key`). Certificate verification cannot be disabled.
+   If the broker has no TLS listener, explicitly choose `mqtt_tls: false`,
+   `allow_insecure_mqtt: true`, and its actual port (commonly 1883), restricted
+   to an isolated local connection. This exception transmits credentials and
+   command codes without encryption; it must not cross an untrusted network.
+3. Keep `allow_remote_disarm: false` unless remote disarming is required. To
+   enable it, choose a separate 6-12 digit `command_code` and enable the option.
+   Do not reuse the installer code. Discovery will ask for the command code for
+   both arming and disarming. Automations must include it when configured.
+4. HTTP is off by default. MQTT-only installations need no HTTP key or published
+   port. Existing `port` and `key` fields do not enable HTTP. If needed, set
+   `http_enabled`, `http_host`, `port`, a random `key`, and TLS certificate/key
+   paths. The container port is 7777; keep that internal port when using the
+   add-on's port mapping. Enable the host mapping separately. Non-loopback
+   bindings require TLS; loopback is inside the container, not the host.
+5. HTTP clients must use `Authorization: Bearer <token>` and GET `/pima/status`
+   for reads, POST `/pima` with an `application/json` body for commands. Query
+   keys and mutating GET requests are rejected. POST returns 202 for a queued
+   command, not proof that the alarm changed state; inspect the resulting status.
+6. Old retained MQTT commands must be removed privately during migration.
+   The bridge rejects retained/duplicate deliveries and expires queued work,
+   but broker authorization must still prevent untrusted publishers.
+7. Test serial/Ethernet connection, loss/recovery, availability, arming and
+   deliberately authorized disarming on the actual device in a maintenance
+   window. Verify 32/96/144-zone mapping for the installed model. Local tests
+   simulate the protocol; they cannot certify device timing or hardware behavior.
+8. Roll back to the recorded image and private configuration if needed, restore
+   the prior discovery configuration, and keep network/ACL containment in place.
+   A rollback restores the old software's vulnerabilities.
+
+## Other compatibility changes
+
+- Command partitions are a JSON array of unique integers from 1 to 16; strings,
+  booleans and comma-separated query lists are rejected.
+- A selected serial device is required if discovery finds zero or multiple
+  `/dev/serial/by-path` entries. The runtime keeps only that device's group.
+- CLI secret flags are removed. Start with `--options-file /path/to/private.json`;
+  file permissions must restrict that file to the service owner. Manual root
+  installations need the `pima` system account, or should run as an existing
+  unprivileged service account with access to the chosen serial device.
+- The HTTP listener has at most eight concurrent requests, a three-second socket
+  timeout and a ten-second total request deadline. Commands run in a separate
+  bounded worker queue; MQTT's network callback never performs alarm I/O.
+- Paho MQTT uses the version 2 callback API. Runtime dependencies are pinned.
+- The changelog workflow emits an artifact; maintainers integrate it through a
+  reviewed PR instead of a workflow pushing directly to main.
+- `image_tag: latest` was removed: Supervisor selects the tag from `version`.
+
+## Local verification
+
+Use an isolated virtual environment, install `requirements.txt` with
+`pip install --require-hashes -r requirements.txt`, then install
+`requirements-dev.txt`. Run `python -m pytest -q`, `python -m ruff check .` and
+`python scripts/check_public_files.py`. Tests use synthetic credentials and
+fakes, never the running alarm or Home Assistant. CI additionally builds the
+container and tests dropping root with networking disabled.

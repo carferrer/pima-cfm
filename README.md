@@ -8,3 +8,9 @@ Use this add-on to add support for PIMA Alarms. See [here](https://github.com/ca
 
 
 [amd64-shield]: https://img.shields.io/badge/amd64-yes-green.svg
+# Security update 2026.12.06
+
+This version changes authentication and secure defaults. Read
+[the migration guide](docs/UPGRADE-2026.12.md), [configuration](DOCS.md), and
+[security guidance](SECURITY.md) before installing. HTTP and remote disarming
+are disabled by default; MQTT requires credentials and defaults to verified TLS.

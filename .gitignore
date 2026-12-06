@@ -1,0 +1,16 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.venv*/
+options.json
+options.*.json
+*.pem
+*.key
+*.crt
+.env
+.env.*
+*.log
+dist/
+build/
+*.egg-info/
