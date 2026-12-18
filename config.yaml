@@ -28,6 +28,8 @@ options:
   log_level: "WARNING"
   login: null
   zones: "32"
+  poll_outputs: true
+  trigger_from_outputs: true
   mqtt_discovery_max_zone: 8
   mqtt_host: "core-mosquitto"
   mqtt_port: 8883
@@ -41,6 +43,8 @@ schema:
   log_level: "list(CRITICAL|ERROR|WARNING|INFO|DEBUG)?"
   login: "password"
   zones: "list(32|96|144)?"
+  poll_outputs: "bool?"
+  trigger_from_outputs: "bool?"
   mqtt_discovery_max_zone: "int(0,144)"
   mqtt_host: "str?"
   mqtt_port: "port?"

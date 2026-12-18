@@ -9,6 +9,8 @@ import re
 class Settings:
     login: str = ''
     zones: int = 32
+    poll_outputs: bool = True
+    trigger_from_outputs: bool = True
     serialport: str = ''
     pima_host: str = ''
     pima_port: int = 10001

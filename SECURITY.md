@@ -32,7 +32,7 @@ problems through a private channel agreed with the maintainer.
   logged. State changes are not dumped to ordinary logs either.
 - A stale, missing or unauthenticated status is unavailable, not disarmed.
   Availability requires a successful poll within fifteen seconds; output-query
-  failures also invalidate the state. MQTT connectivity alone is not health.
+  failures also invalidate the state when polling outputs. MQTT connectivity alone is not health.
 
 ## Broker authorization (apply separately during an approved deployment)
 
@@ -43,6 +43,10 @@ For the default topic prefix, the bridge may read `pima_alarm/command`, write
 configuration topics. Home Assistant may write `pima_alarm/command` and read
 the state, availability and discovery topics. Other IoT clients must have no
 write permission on those topics, including state/discovery spoofing paths.
+In external alert mode only, the trusted automation also needs publish access
+to the exact status topic for non-retained events. This permission can spoof
+panel state and alerts. Restrict it to a trusted publisher, avoid wildcard
+grants, and keep it separate from command and discovery permissions.
 Account for existing retained discovery topics when migrating ACLs. Do not
 paste a broad `readwrite #` rule into a shared broker.
 

@@ -58,6 +58,8 @@ log_level: WARNING
 login: "<installer-code>"
 serialport: "/dev/serial/by-id/<serial-device>"
 zones: "32"
+poll_outputs: true
+trigger_from_outputs: true
 mqtt_discovery_max_zone: 8
 mqtt_host: core-mosquitto
 mqtt_port: 1883
@@ -89,6 +91,38 @@ Verify that the diagnostic timestamp advances while zones are unchanged,
 and that an output timeout makes the panel unavailable without clearing a
 triggered alarm. On rollback, restore the previous discovery configuration
 and remove only the new sensor's discovery and retained data if appropriate.
+
+## External alerts
+
+If a trusted automation already decides whether to send a critical notification,
+override these two options in the example above to keep collecting siren data.
+
+```yaml
+poll_outputs: true
+trigger_from_outputs: false
+```
+
+- The bridge keeps publishing retained JSON snapshots. Only the trusted
+  automation sends the exact **non-retained** text `triggered` on
+  `<mqtt_topic>/status` when notifications are enabled. When muted, omit that
+  event. Keep local actions independent. No command or mute entity is required
+  by the bridge. See [broker permissions](../SECURITY.md).
+- The external template also accepts plain `arming` and `disarming`. Text
+  events are transient. The next valid panel snapshot (including a reconnect)
+  restores the partition state. A status message cannot operate the alarm.
+- Check for previous discovery publishers before switching. Keep the existing
+  bridge topic `<mqtt_discovery_prefix>/alarm_control_panel/pima_alarm/pima_alarm/config`
+  and unique ID `pima_alarm`. Back up and retire conflicting overrides, including
+  any retained configuration on the shorter `.../alarm_control_panel/pima_alarm/config`
+  path, during migration. The bridge never deletes another publisher's panel.
+- Compare `outputs` and `alarmed zones` in the same `/status` snapshot with
+  the automation's decision. A physical alarm alone will no longer generate
+  `triggered` in external mode, even if the automation is offline. Verify both
+  muted and unmuted behavior and independent protection before relying on it.
+- Only consider `poll_outputs: false` after validation. It skips output requests
+  entirely, including after commands. This also selects external alerts even if
+  `trigger_from_outputs` was left at its default. Restore both options to
+  `true` for automatic siren-based detection.
 
 ## Other compatibility changes
 

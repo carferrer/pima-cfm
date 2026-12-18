@@ -41,6 +41,23 @@ def test_addon_has_safe_defaults_and_no_config_write_mount():
         assert config['schema'][name].startswith('password')
 
 
+def test_output_options_are_independent_and_preserve_legacy_defaults():
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
+    legacy = Settings.from_dict(options)
+    for name in ('poll_outputs', 'trigger_from_outputs'):
+        assert getattr(legacy, name) is True
+        assert config['options'][name] is True
+        assert config['schema'][name] == 'bool?'
+        with pytest.raises(ValueError):
+            Settings.from_dict({**options, name: 'false'})
+    guide = (ROOT / 'docs/UPGRADE-2026.12.md').read_text(encoding='utf-8')
+    example = guide.split('## External alerts', 1)[1].split('```yaml', 1)[1].split('```', 1)[0]
+    external = Settings.from_dict({**options, **yaml.safe_load(example)})
+    assert external.poll_outputs and not external.trigger_from_outputs
+    assert not Settings.from_dict({**options, 'poll_outputs': False}).poll_outputs
+
+
 def test_plain_mqtt_upgrade_example():
     guide = (ROOT / 'docs/UPGRADE-2026.12.md').read_text(encoding='utf-8')
     example = guide.split('## Example for 2026.09.02', 1)[1].split('```yaml', 1)[1].split('```', 1)[0]

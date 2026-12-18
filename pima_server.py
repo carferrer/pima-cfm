@@ -233,8 +233,11 @@ class AlarmServer(threading.Thread):
     def _set_status(self, status, outputs, sampled_at=None):
         if not status.get('logged in') or 'partitions' not in status:
             raise pima.Error('Unauthenticated or incomplete alarm status.')
+        if outputs is None and _settings.poll_outputs:
+            raise pima.Error('Missing required output sample.')
         status = copy.deepcopy(status)
-        status['outputs'] = set(outputs)
+        # A skipped read is unknown. An empty set means a verified all-off sample.
+        status['outputs'] = None if outputs is None else set(outputs)
         with self._status_lock:
             changed = not self._fresh() or self._status != status
             self._status = status
@@ -250,7 +253,7 @@ class AlarmServer(threading.Thread):
                 mqtt_publish_status(status)
             self._availability(True)
 
-    def _read_outputs(self, status):
+    def _process_status(self, status):
         # Never combine new zones with guessed or cached siren bits. The two
         # zone entities can update independently of the complete panel snapshot.
         def observe(sample):
@@ -270,7 +273,7 @@ class AlarmServer(threading.Thread):
 
         sampled_at = None
         observe(status)
-        outputs = self._alarm.get_outputs(on_status=observe)
+        outputs = self._alarm.get_outputs(on_status=observe) if _settings.poll_outputs else None
         self._set_status(status, outputs, sampled_at)
 
     def _poll(self):
@@ -286,7 +289,7 @@ class AlarmServer(threading.Thread):
             status = self._alarm.login(_settings.login)
         if not status.get('logged in'):
             raise pima.Error('Alarm login failed.')
-        self._read_outputs(status)
+        self._process_status(status)
 
     def run(self):
         delay = 1
@@ -324,7 +327,7 @@ class AlarmServer(threading.Thread):
             if not can_send():
                 raise pima.CommandCancelled('Command no longer valid.')
             status = self._alarm.arm(mode, parts, can_send=can_send)
-            self._read_outputs(status)
+            self._process_status(status)
             return self.get_status()
         except pima.CommandCancelled:
             # No physical command was sent. Keep a healthy session intact.
@@ -522,6 +525,33 @@ def mqtt_publish_availability(available):
                              payload='online' if available else 'offline', retain=True)
 
 
+def panel_template(settings):
+    """Select one authority for triggered while keeping the same MQTT panel."""
+    if settings.poll_outputs and settings.trigger_from_outputs:
+        # Never treat a missing output sample as confirmation that sirens are off.
+        source = (
+            "{% if value_json is not defined or value_json is not mapping "
+            "or value_json.get('outputs') is not sequence "
+            "or value_json.outputs is string or value_json.outputs is mapping %}unknown"
+            "{% elif 0 in value_json.outputs or 1 in value_json.outputs %}triggered"
+        )
+    else:
+        # A trusted automation publishes plain, non-retained events on /status.
+        # Its mute decision must not be bypassed by either output or zone bits.
+        source = (
+            "{% if value is defined and value in ('triggered', 'arming', 'disarming') %}{{ value }}"
+            "{% elif value_json is not defined or value_json is not mapping %}unknown"
+        )
+    return source + (
+        "{% elif value_json.get('partitions') is not mapping %}unknown"
+        "{% elif value_json.partitions.get('1') == 'home1' %}armed_home"
+        "{% elif value_json.partitions.get('1') == 'home2' %}armed_night"
+        "{% elif value_json.partitions.get('1') == 'full_arm' %}armed_away"
+        "{% elif value_json.partitions.get('1') == 'disarm' %}disarmed"
+        "{% else %}unknown{% endif %}"
+    )
+
+
 def mqtt_publish_discovery() -> None:
   if _mqtt_client:
     device_info = {
@@ -558,12 +588,7 @@ def mqtt_publish_discovery() -> None:
         'code_disarm_required':
             True,
         'supported_features': ['arm_home', 'arm_away', 'arm_night'],
-        'value_template':
-            """{% if 0 in value_json['outputs'] or 1 in value_json['outputs'] %}triggered{%
-                              elif value_json['partitions']['1'] == 'home1' %}armed_home{%
-                              elif value_json['partitions']['1'] == 'home2' %}armed_night{%
-                              elif value_json['partitions']['1'] == 'full_arm' %}armed_away{%
-                              elif value_json['partitions']['1'] == 'disarm' %}disarmed{% else %}unknown{% endif %}""",
+        'value_template': panel_template(_settings),
         'payload_disarm':
             '{"command": "arm", "mode": "disarm"}',
         'payload_arm_home':

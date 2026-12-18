@@ -20,6 +20,8 @@ see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-202
 | --- | --- |
 | login | Required installer code, 4-6 ASCII digits; kept as a string |
 | zones | 32; supported values are 32, 96 and 144 |
+| poll_outputs | true. Read physical outputs after each SYSTEM poll and arm/disarm response. |
+| trigger_from_outputs | true. Use outputs 0 and 1 for the MQTT panel's triggered state when polled. |
 | serialport | Explicit serial device, or autodetect only when exactly one exists |
 | pima_host / pima_port | Alternative Ethernet connection; port defaults to 10001 |
 | mqtt_host / mqtt_port | core-mosquitto / 8883 |
@@ -74,9 +76,28 @@ write access and Home Assistant read access before upgrading.
 | Topic | What it reports |
 |---|---|
 | `/zones` | Open and alarmed zones from each changed, authenticated SYSTEM sample, including samples received while waiting for outputs. |
-| `/status` | The latest complete sample with verified outputs. The alarm panel reports `triggered` while output 0 or 1 is active. |
+| `/status` | Panel snapshot with verified outputs when polled. Otherwise `outputs` is JSON `null`. |
 | `/last_success` | UTC timestamp of the most recent valid SYSTEM reading, even without state changes. |
-| `/LWT` | Availability of the complete alarm state. Missing outputs or a sample aged 15 seconds makes it unavailable. |
+| `/LWT` | Availability of the complete alarm state. A failed required read or a sample aged 15 seconds makes it unavailable. |
+
+### Choosing the source of triggered
+
+| poll_outputs | trigger_from_outputs | MQTT panel behavior |
+|---|---|---|
+| true | true | Default. Output 0 or 1 sets `triggered`. |
+| true | false | Monitor real outputs but leave the alert decision to an external automation. |
+| false | either | SYSTEM only. External alerts only, with no independent siren detection. |
+
+Alarmed zones remain independent sensors in every mode. They never substitute for
+verified outputs. With polling enabled a failed output read still invalidates
+the panel even when an external automation controls alerts. With polling disabled,
+a valid authenticated SYSTEM sample suffices for availability. MQTT and HTTP
+return `outputs: null` for unobserved outputs and `outputs: []` for verified inactivity.
+
+See [external alerts](docs/UPGRADE-2026.12.md#external-alerts) before changing
+either option. Check that the external source covers the required alarm types.
+
+### Diagnostic timestamp
 
 The diagnostic sensor **Última lectura correcta** remains visible during a
 panel outage. It measures communication with the panel, not the age of the

@@ -140,6 +140,141 @@ def test_discovery_and_sirens_remain_independent_of_zones(rig):
     assert r.values('lab/zones')[-1]['alarmed zones'] == [1]
 
 
+def panel_config(r):
+    server.mqtt_publish_discovery()
+    return r.values('ha/alarm_control_panel/pima_alarm/pima_alarm/config')[-1]
+
+
+def render_panel(config, payload):
+    template = jinja2.Template(config['value_template'], undefined=jinja2.StrictUndefined)
+    if isinstance(payload, str):
+        return template.render(value=payload)
+    return template.render(value=json.dumps(payload), value_json=payload)
+
+
+@pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
+def test_system_only_poll_and_recovery(rig):
+    r = rig
+    server._settings.poll_outputs = False
+    panel = panel_config(r)
+    r.feed(r.system(opened=1, alarming=1), r.system(opened=1, alarming=1))
+    r.bridge._poll()
+    r.advance(1)
+    r.bridge._poll()
+    assert r.values('send') == [b'\x05\x00'] * 2
+    assert r.values('lab/zones') == [{'open zones': [1], 'alarmed zones': [1]}]
+    assert len(r.values('lab/last_success')) == 2
+    status, = r.values('lab/status')
+    assert status['outputs'] is None
+    assert r.bridge.get_status()['outputs'] is None
+    assert render_panel(panel, status) == 'armed_away'
+    assert render_panel(panel, 'triggered') == 'triggered'
+    assert r.bridge.is_available()
+    r.advance(server.STATUS_TTL)
+    r.bridge.check_availability()
+    assert r.values('lab/LWT') == ['online', 'offline']
+    r.reconnect()
+    assert r.values('lab/status') == [status]
+    r.feed(r.system(mode=0))
+    r.bridge._poll()
+    assert r.values('lab/LWT')[-1] == 'online'
+    assert render_panel(panel, r.values('lab/status')[-1]) == 'disarmed'
+
+
+@pytest.mark.parametrize('mode,expected', [(pima.Arm.HOME1, 'home1'), (pima.Arm.DISARM, 'disarm')])
+def test_system_only_uses_real_arm_reply_without_output_request(rig, mode, expected):
+    r = rig
+    server._settings.poll_outputs = False
+    r.feed(r.system(), r.system(), r.system(mode=mode.value[0]))
+    r.bridge._poll()
+    status = r.bridge.arm(mode, {1})
+    assert b'\x0e\x03' not in r.values('send')
+    assert status['outputs'] is None
+    assert status['partitions'][1] == expected
+    assert len(r.values('lab/last_success')) == 2
+
+
+def test_system_only_rejects_untrusted_panel(rig, monkeypatch):
+    r = rig
+    server._settings.poll_outputs = False
+    monkeypatch.setattr(r.bridge._alarm, 'login', Mock(return_value={'logged in': False}))
+    r.feed(r.system(authenticated=False))
+    with pytest.raises(pima.Error):
+        r.bridge._poll()
+    assert not r.bridge.is_available()
+    for topic in ('lab/status', 'lab/zones', 'lab/last_success'):
+        assert not r.values(topic)
+
+
+@pytest.mark.parametrize('muted', [False, True])
+def test_external_trigger_keeps_siren_and_zone_telemetry_independent(rig, muted):
+    r = rig
+    server._settings.trigger_from_outputs = False
+    config = panel_config(r)
+    assert config['unique_id'] == 'pima_alarm'
+    assert config['state_topic'] == 'lab/status'
+    assert config['availability_topic'] == 'lab/LWT'
+    assert 'trigger' not in config['supported_features']
+    r.feed(r.system(), r.system(alarming=1), r.outputs(3))
+    r.bridge._poll()
+    assert b'\x0e\x03' in r.values('send')
+    sample = r.values('lab/status')[-1]
+    assert sample['outputs'] == [0, 1]
+    assert r.values('lab/zones')[-1]['alarmed zones'] == [1]
+    # The existing automation sends one non-retained event only when unmuted.
+    payloads = [sample] if muted else [sample, 'triggered']
+    assert [render_panel(config, v) for v in payloads] == (
+        ['armed_away'] if muted else ['armed_away', 'triggered'])
+    r.reconnect()
+    assert render_panel(panel_config(r), r.values('lab/status')[-1]) == 'armed_away'
+    assert r.values('lab/status')[-1]['outputs'] == [0, 1]
+    assert r.values('lab/LWT')[-1] == 'online'
+    r.feed(r.system(mode=0), r.outputs())
+    r.bridge._poll()
+    assert render_panel(config, r.values('lab/status')[-1]) == 'disarmed'
+
+
+def test_missing_required_output_sample_cannot_authorize_commands(rig, monkeypatch):
+    server._settings.trigger_from_outputs = False
+    monkeypatch.setattr(rig.bridge._alarm, 'get_outputs', Mock(return_value=None))
+    rig.feed(rig.system())
+    with pytest.raises(pima.Error):
+        rig.bridge._poll()
+    assert not rig.bridge.is_available()
+    assert not rig.values('lab/status')
+
+
+def test_external_trigger_still_requires_verified_outputs_when_polled(rig):
+    r = rig
+    server._settings.trigger_from_outputs = False
+    r.feed(r.system(), r.outputs(1))
+    r.bridge._poll()
+    r.feed(r.system(opened=1), r.outputs(0, 14))
+    with pytest.raises(pima.Error):
+        r.bridge._poll()
+    assert [v['outputs'] for v in r.values('lab/status')] == [[0]]
+    assert r.values('lab/zones')[-1]['open zones'] == [1]
+
+
+@pytest.mark.parametrize('poll,physical', [(True, True), (True, False), (False, True), (False, False)])
+def test_discovery_only_allows_explicit_external_states(rig, poll, physical):
+    server._settings.poll_outputs = poll
+    server._settings.trigger_from_outputs = physical
+    config = panel_config(rig)
+    for text in ('triggered', 'arming', 'disarming'):
+        assert render_panel(config, text) == ('unknown' if poll and physical else text)
+    for invalid in ('disarmed', 'armed_away', 'disarm', 'unexpected', '', 'TRIGGERED', {}, None):
+        assert render_panel(config, invalid) == 'unknown'
+    for mode, expected in [('home1', 'armed_home'), ('home2', 'armed_night'),
+                           ('full_arm', 'armed_away'), ('disarm', 'disarmed')]:
+        data = {'partitions': {'1': mode}, 'outputs': [0], 'alarmed zones': [1]}
+        assert render_panel(config, data) == ('triggered' if poll and physical else expected)
+        data['outputs'] = []
+        assert render_panel(config, data) == expected
+        data.pop('outputs')
+        assert render_panel(config, data) == ('unknown' if poll and physical else expected)
+
+
 def test_unchanged_status_updates_only_timestamp_and_reconnect_preserves_it(rig):
     r = rig
     for _ in range(2):
