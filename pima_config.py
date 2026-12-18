@@ -71,8 +71,6 @@ class Settings:
         if settings.command_code and (not re.fullmatch(r'[0-9]{6,12}', settings.command_code)
                                       or settings.command_code == settings.login):
             raise ValueError('command_code must be 6-12 digits and differ from login.')
-        if settings.allow_remote_disarm and not settings.command_code:
-            raise ValueError('Remote disarming requires a separate command_code.')
         if settings.mqtt_host:
             if not settings.mqtt_user or not settings.mqtt_pass:
                 raise ValueError('MQTT requires a dedicated username and password.')

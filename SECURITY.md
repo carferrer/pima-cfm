@@ -13,12 +13,14 @@ problems through a private channel agreed with the maintainer.
   TLS whenever binding beyond loopback. Only POST accepts commands; URL keys
   and GET mutations are removed.
 - MQTT requires a username and password. TLS verifies the server certificate
-  and hostname. Plaintext requires an explicit exception. TLS does not replace
-  broker authorization: a compromised authorized publisher can still arm the
-  alarm and, if it knows the separate code, disarm it when enabled.
-- Remote disarming is disabled. Enabling it requires a distinct 6-12 digit
-  command code, checked in this server, not just Home Assistant's UI. When a
-  command code is configured, it is required for every arm/disarm command.
+  and hostname. Plaintext requires an explicit exception and exposes broker
+  credentials and any command code to anyone able to observe the connection.
+- Remote disarming is disabled by default on both transports. If you enable
+  `allow_remote_disarm` without `command_code`, any client with publish access
+  to the MQTT command topic can disarm the alarm. Check broker ACLs first.
+  HTTP disarm always requires a Bearer token and a configured, matching code.
+- When set, the server requires the separate 6-12 digit command code for
+  every arm and disarm command on both transports. Keep it distinct from login.
   Code-bearing commands are limited to five attempts per minute, including
   successful attempts; all arm commands are limited to thirty per minute.
 - Retained and duplicate MQTT deliveries are discarded. The bounded command

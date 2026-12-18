@@ -91,7 +91,7 @@ def parse_command(payload):
     return value
 
 
-def validate_command(query):
+def validate_command(query, *, from_mqtt=False):
     if not isinstance(query, dict):
         raise CommandError('Expected a command object.')
     command = query.get('command')
@@ -110,19 +110,23 @@ def validate_command(query):
             or any(type(p) is not int or not 1 <= p <= 16 for p in parts)
             or len(set(parts)) != len(parts)):
         raise CommandError('Partitions must be distinct integers from 1 to 16.')
-    if mode == pima.Arm.DISARM and not _settings.allow_remote_disarm:
-        raise CommandError('Remote disarming is disabled.', 403)
+    if mode == pima.Arm.DISARM:
+        if not _settings.allow_remote_disarm:
+            raise CommandError('Remote disarming is disabled.', 403)
+        # Only the MQTT callback may opt in. Never infer the source from JSON.
+        if not from_mqtt and not _settings.command_code:
+            raise CommandError('Disarming requires a configured command code.', 403)
     if _settings.command_code:
         _code_limit.take()
         code = query.get('code')
-        if not isinstance(code, str) or not hmac.compare_digest(
-                code.encode('utf-8'), _settings.command_code.encode('utf-8')):
+        if not isinstance(code, str) or not code.isascii() or not hmac.compare_digest(
+                code, _settings.command_code):
             raise CommandError('Invalid command code.', 403)
     return mode, set(parts)
 
 
 def RunJsonCommand(query):
-    """Synchronous internal API; all transports share validation and policy."""
+    """Synchronous internal API with the same code requirements as HTTP."""
     mode, parts = validate_command(query)
     if _pima_server is None:
         raise CommandError('Alarm unavailable.', 503)
@@ -132,8 +136,8 @@ def RunJsonCommand(query):
     return _pima_server.arm(mode, parts)
 
 
-def enqueue_command(query):
-    mode, parts = validate_command(query)
+def enqueue_command(query, *, from_mqtt=False):
+    mode, parts = validate_command(query, from_mqtt=from_mqtt)
     if mode is None:
         raise CommandError('Only arm commands may be queued.')
     _command_limit.take()
@@ -492,7 +496,7 @@ def mqtt_on_message(client, userdata, message):
         if query.get('command') == 'status':
             validate_command(query)
             return  # Poller owns status; requests cannot overwrite retained state.
-        enqueue_command(query)
+        enqueue_command(query, from_mqtt=True)
     except CommandError:
         logging.warning('MQTT command rejected.')
     except Exception:
@@ -647,7 +651,7 @@ def mqtt_publish_discovery() -> None:
         'code_arm_required':
             bool(_settings.command_code),
         'code_disarm_required':
-            True,
+            bool(_settings.command_code),
         'supported_features': ['arm_home', 'arm_away', 'arm_night'],
         'value_template': panel_template(_settings),
         'payload_disarm':

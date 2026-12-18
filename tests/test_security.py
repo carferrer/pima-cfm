@@ -45,10 +45,14 @@ def message(payload, **kwargs):
 
 
 @pytest.mark.parametrize('flag', ['retain', 'dup'])
-def test_replayed_disarm_is_ignored(flag):
+@pytest.mark.parametrize('code', ['', '654321'])
+def test_replayed_disarm_is_ignored(flag, code):
     server._settings.allow_remote_disarm = True
-    server._settings.command_code = '654321'
-    msg = message(b'{"command":"arm","mode":"disarm","code":"654321"}', **{flag: True})
+    server._settings.command_code = code
+    command = {'command': 'arm', 'mode': 'disarm'}
+    if code:
+        command['code'] = code
+    msg = message(json.dumps(command).encode(), **{flag: True})
     server.mqtt_on_message(None, None, msg)
     assert server._commands.empty()
     server._pima_server.arm.assert_not_called()
@@ -110,6 +114,50 @@ def test_valid_command_is_queued_without_blocking_mqtt():
     server._pima_server.arm.assert_not_called()
 
 
+@pytest.mark.parametrize('code', ['', '654321'])
+@pytest.mark.parametrize('action,mode', [
+    ('arm_home', pima.Arm.HOME1), ('arm_night', pima.Arm.HOME2),
+    ('arm_away', pima.Arm.FULL_ARM), ('disarm', pima.Arm.DISARM),
+])
+def test_mqtt_discovery_commands_round_trip(action, mode, code):
+    options = dict(login='1234', mqtt_user='test', mqtt_pass='fake', mqtt_port=1883,
+                   mqtt_tls=False, allow_insecure_mqtt=True, allow_remote_disarm=True,
+                   mqtt_discovery_max_zone=0)
+    if code:
+        options['command_code'] = code
+    server._settings = Settings.from_dict(options)
+    server._mqtt_client = Mock()
+    server.mqtt_publish_discovery()
+    panel = json.loads(server._mqtt_client.publish.call_args.kwargs['payload'])
+    assert panel['code_arm_required'] is bool(code)
+    assert panel['code_disarm_required'] is bool(code)
+    payload = panel['payload_' + action]
+    if code:
+        assert panel['code'] == 'REMOTE_CODE'
+        payload = jinja2.Template(panel['command_template']).render(action=payload, code=code)
+    else:
+        assert 'code' not in panel and 'command_template' not in panel
+        assert 'code' not in json.loads(payload)
+    server.mqtt_on_message(None, None, message(payload.encode()))
+    assert server._commands.get_nowait()[1:] == (mode, {1})
+    assert server._commands.empty()
+
+
+@pytest.mark.parametrize('mode', ['full_arm', 'home1', 'home2', 'disarm'])
+@pytest.mark.parametrize('fields', [{}, {'code': '000000'}])
+def test_mqtt_configured_code_is_mandatory(mode, fields):
+    server._settings.allow_remote_disarm = True
+    server._settings.command_code = '654321'
+    body = json.dumps({'command': 'arm', 'mode': mode, **fields}).encode()
+    server.mqtt_on_message(None, None, message(body))
+    assert server._commands.empty()
+
+
+def test_mqtt_disarm_disabled_by_default():
+    server.mqtt_on_message(None, None, message(b'{"command":"arm","mode":"disarm"}'))
+    assert server._commands.empty()
+
+
 def test_full_queue_is_rejected():
     for _ in range(8):
         server.enqueue_command({'command': 'arm', 'mode': 'home1'})
@@ -151,6 +199,43 @@ def http_request(method, path, body=b'', auth=True, headers=None):
     connection = FakeSocket()
     server.HTTPRequestHandler(connection, ('127.0.0.1', 12345), Mock())
     return connection.output.getvalue()
+
+
+def test_only_mqtt_can_disarm_without_configured_code():
+    server._settings = Settings.from_dict(dict(
+        login='1234', mqtt_user='test', mqtt_pass='fake', allow_remote_disarm=True,
+        http_enabled=True, key='x' * 32))
+    body = b'{"command":"arm","mode":"disarm"}'
+    server.mqtt_on_message(None, None, message(body))
+    assert server._commands.get_nowait()[1:] == (pima.Arm.DISARM, {1})
+    assert b'403' in http_request('POST', '/pima', body).splitlines()[0]
+    with pytest.raises(server.CommandError) as error:
+        server.RunJsonCommand(json.loads(body))
+    assert error.value.status == 403
+    server._pima_server.arm.assert_not_called()
+    assert server._commands.empty()
+
+
+@pytest.mark.parametrize('configured,fields,auth,enabled,status', [
+    ('', {'code': ''}, True, True, 403),
+    ('', {'code': '654321'}, True, True, 403),
+    ('', {'from_mqtt': True}, True, True, 400),
+    ('654321', {}, True, True, 403),
+    ('654321', {'code': '000000'}, True, True, 403),
+    ('654321', {'code': '654321'}, False, True, 401),
+    ('654321', {'code': '654321'}, True, False, 403),
+    ('654321', {'code': '654321'}, True, True, 202),
+])
+def test_http_disarm_requires_token_permission_and_code(configured, fields, auth, enabled, status):
+    server._settings.allow_remote_disarm = enabled
+    server._settings.command_code = configured
+    body = json.dumps({'command': 'arm', 'mode': 'disarm', **fields}).encode()
+    response = http_request('POST', '/pima', body, auth=auth)
+    assert str(status).encode() in response.splitlines()[0]
+    if status == 202:
+        assert server._commands.get_nowait()[1:] == (pima.Arm.DISARM, {1})
+    assert server._commands.empty()
+    server._pima_server.arm.assert_not_called()
 
 
 def test_legacy_get_neither_mutates_nor_logs_secret(caplog):
@@ -276,7 +361,7 @@ def test_disconnect_callback_does_not_block_reconnecting():
 
 
 @pytest.mark.parametrize('changes', [
-    {'allow_remote_disarm': True}, {'command_code': '1234'},
+    {'allow_remote_disarm': True, 'command_code': '1234'},
     {'login': '123456', 'command_code': '123456'}, {'mqtt_tls': False},
     {'mqtt_pass': ''}, {'mqtt_topic': '#'}, {'mqtt_discovery_prefix': 'homeassistant/+'},
     {'mqtt_tls': 'false'}, {'zones': True}, {'login': '\u0661\u0662\u0663\u0664'},

@@ -35,8 +35,8 @@ see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-202
 | mqtt_client_id | Empty; let the MQTT client generate an identifier |
 | mqtt_discovery_prefix | homeassistant |
 | mqtt_discovery_max_zone | 8; cannot exceed the configured number of zones |
-| allow_remote_disarm | false |
-| command_code | Optional independent 6-12 digit code; required if remote disarm is enabled; applies to all arm/disarm commands |
+| allow_remote_disarm | false. Explicitly enable to permit remote disarming. |
+| command_code | Separate 6-12 digit string. Optional for MQTT, mandatory for HTTP disarm. If set, required on every arm and disarm command. |
 | http_enabled | false |
 | http_host / port | 127.0.0.1 / 7777; loopback is inside the container |
 | key | Required only when HTTP is enabled; random URL-safe token of at least 32 characters |
@@ -57,11 +57,20 @@ Do not place tokens in URLs or paste credential-bearing commands into shell hist
 - POST /pima with the same header and application/json accepts a validated
   command object. Fields: command = arm, mode = full_arm/home1/home2/disarm,
   optional partitions = integer array (default [1]), and code when configured.
+  HTTP disarm requires the Bearer token, `allow_remote_disarm: true` and the
+  correct configured code. Without a configured code, HTTP disarm returns
+  403 even when MQTT disarm is allowed.
 - A 202 response acknowledges the queue only. Verify the resulting physical state.
   A command can expire or fail and will not be automatically retried.
 - Invalid input returns 4xx; invalid authentication does not stop the server.
 
 ## MQTT
+
+Omit `command_code` to use the original MQTT commands without a keypad prompt.
+With `allow_remote_disarm: true` and no code, **any client allowed to publish
+to the command topic can disarm the panel**. Restrict publish permissions first.
+If a code is set, the panel asks for it on arm and disarm, and automations
+must supply it too.
 
 Commands use <mqtt_topic>/command with retain=false. Status and availability are
 retained on <mqtt_topic>/status and <mqtt_topic>/LWT. Home Assistant discovery

@@ -16,10 +16,13 @@ the migration and a maintenance window have been reviewed. The add-on declares
    `allow_insecure_mqtt: true`, and its actual port (commonly 1883), restricted
    to an isolated local connection. This exception transmits credentials and
    command codes without encryption; it must not cross an untrusted network.
-3. Keep `allow_remote_disarm: false` unless remote disarming is required. To
-   enable it, choose a separate 6-12 digit `command_code` and enable the option.
-   Do not reuse the installer code. Discovery will ask for the command code for
-   both arming and disarming. Automations must include it when configured.
+3. Keep `allow_remote_disarm: false` unless remote disarming is required.
+   For existing MQTT automations without a code, restrict command publishing
+   first, then set `allow_remote_disarm: true` and omit `command_code`.
+   Every client with write access to the command topic can then disarm.
+   To require a code, set `command_code` to a quoted string of 6-12 digits
+   distinct from the installer code. The panel will prompt on arm and disarm.
+   Automations must supply the code for both actions when configured.
 4. HTTP is off by default. MQTT-only installations need no HTTP key or published
    port. Existing `port` and `key` fields do not enable HTTP. If needed, set
    `http_enabled`, `http_host`, `port`, a random `key`, and TLS certificate/key
@@ -28,8 +31,10 @@ the migration and a maintenance window have been reviewed. The add-on declares
    bindings require TLS; loopback is inside the container, not the host.
 5. HTTP clients must use `Authorization: Bearer <token>` and GET `/pima/status`
    for reads, POST `/pima` with an `application/json` body for commands. Query
-   keys and mutating GET requests are rejected. POST returns 202 for a queued
-   command, not proof that the alarm changed state; inspect the resulting status.
+   keys and mutating GET requests are rejected. Disarming via HTTP also
+   requires `allow_remote_disarm: true` and a matching configured `command_code`.
+   Without one, HTTP disarm is refused even if MQTT disarm is enabled. A 202
+   response means the command was queued. Verify the resulting panel state.
 6. Old retained MQTT commands must be removed privately during migration.
    The bridge rejects retained/duplicate deliveries and expires queued work,
    but broker authorization must still prevent untrusted publishers.
