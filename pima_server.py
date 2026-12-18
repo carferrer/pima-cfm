@@ -151,12 +151,15 @@ def command_worker():
         except queue.Empty:
             continue
         try:
-            if time.monotonic() - created > COMMAND_TTL:
+            deadline = created + COMMAND_TTL
+            if time.monotonic() >= deadline:
                 logging.warning('Expired queued command discarded.')
                 continue
             if _pima_server is not None:
-                # A physical command is never automatically retried.
-                _pima_server.arm(mode, parts)
+                # The queue, lock and initial protocol read share one deadline.
+                _pima_server.arm(mode, parts, deadline=deadline)
+        except pima.CommandCancelled:
+            logging.warning('Command expired or cancelled before transmission.')
         except pima.Error:
             logging.warning('Alarm command failed; it was not retried.')
         finally:
@@ -289,31 +292,43 @@ class AlarmServer(threading.Thread):
         delay = 1
         try:
             while not self._halt.is_set():
-                try:
-                    with self._alarm_lock:
+                with self._alarm_lock:
+                    try:
                         self._poll()
-                    delay = 1
-                except pima.Error:
-                    self._invalidate()
-                    with self._alarm_lock:
+                        delay = 1
+                    except pima.Error:
+                        # Invalidate before a waiting command can use this session.
+                        self._invalidate()
                         self._disconnect()
-                    logging.warning('Alarm unavailable; reconnecting after backoff.')
-                    delay = min(delay * 2, 60)
+                        logging.warning('Alarm unavailable; reconnecting after backoff.')
+                        delay = min(delay * 2, 60)
                 self._halt.wait(delay)
         finally:
             self._invalidate()
             with self._alarm_lock:
                 self._disconnect()
 
-    def arm(self, mode, parts):
-        if not self._alarm_lock.acquire(timeout=1):
-            raise pima.Error('Alarm is busy.')
+    def arm(self, mode, parts, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + COMMAND_TTL
+
+        def can_send():
+            return (not self._halt.is_set() and not _stop.is_set()
+                    and self._alarm is not None and self.is_available()
+                    and time.monotonic() < deadline)
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._alarm_lock.acquire(timeout=remaining):
+            raise pima.CommandCancelled('Expired waiting for the alarm.')
         try:
-            if self._alarm is None or not self.is_available():
-                raise pima.Error('Alarm unavailable.')
-            status = self._alarm.arm(mode, parts)
+            if not can_send():
+                raise pima.CommandCancelled('Command no longer valid.')
+            status = self._alarm.arm(mode, parts, can_send=can_send)
             self._read_outputs(status)
             return self.get_status()
+        except pima.CommandCancelled:
+            # No physical command was sent. Keep a healthy session intact.
+            raise
         except pima.Error:
             self._invalidate()
             self._disconnect()

@@ -3,7 +3,7 @@ import re
 
 import pytest
 import yaml
-from pima_config import load_settings
+from pima_config import Settings, load_settings
 from scripts.render_changelog import render
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +39,21 @@ def test_addon_has_safe_defaults_and_no_config_write_mount():
     assert 'config:rw' not in config.get('map', [])
     for name in ('login', 'mqtt_pass', 'command_code', 'key'):
         assert config['schema'][name].startswith('password')
+
+
+def test_plain_mqtt_upgrade_example():
+    guide = (ROOT / 'docs/UPGRADE-2026.12.md').read_text(encoding='utf-8')
+    example = guide.split('## Example for 2026.09.02', 1)[1].split('```yaml', 1)[1].split('```', 1)[0]
+    options = yaml.safe_load(example)
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    assert options.keys() <= config['schema'].keys()
+    assert options['login'] == '<installer-code>'
+    options.update(login='0123', serialport='/dev/simulated', mqtt_user='test', mqtt_pass='fake')
+    settings = Settings.from_dict({**config['options'], **options})
+    assert settings.login == '0123'
+    assert settings.mqtt_port == 1883
+    assert settings.allow_insecure_mqtt and not settings.mqtt_tls
+    assert not settings.http_enabled and not settings.allow_remote_disarm
 
 
 def test_docker_does_not_copy_entire_workspace():

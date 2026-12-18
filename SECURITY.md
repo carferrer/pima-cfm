@@ -22,8 +22,10 @@ problems through a private channel agreed with the maintainer.
   Code-bearing commands are limited to five attempts per minute, including
   successful attempts; all arm commands are limited to thirty per minute.
 - Retained and duplicate MQTT deliveries are discarded. The bounded command
-  queue expires work after five seconds. Failed physical commands are never
-  automatically retried: verify the actual alarm state before sending another.
+  queue gives each order five seconds from enqueueing to dispatch, including
+  time waiting for the current poll and the initial panel read. An operation
+  already sent can finish later. Failed physical commands are never retried
+  automatically. Verify the actual alarm state before sending another.
   This does not provide cryptographic replay protection against an authorized
   client that deliberately submits a fresh copy; broker ACLs and TLS are essential.
 - Protocol frames, HTTP URLs, authorization headers and command codes are not

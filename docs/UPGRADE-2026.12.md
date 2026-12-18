@@ -41,6 +41,41 @@ the migration and a maintenance window have been reviewed. The add-on declares
    the prior discovery configuration, and keep network/ACL containment in place.
    A rollback restores the old software's vulnerabilities.
 
+## Example for 2026.09.02 with local MQTT and no TLS
+
+Use this only on a trusted, isolated connection. MQTT credentials, commands
+and sensor data travel in clear text. Keep the broker off the public Internet.
+Leave TLS enabled on any existing encrypted clients.
+
+Back up your private settings and stop PIMA before the manual update. Save
+the new options before starting it again. Replace the four placeholders
+locally and keep your current serial path, zone count, discovery limit,
+broker host, port and topic prefixes. Keep your existing `mqtt_client_id`
+if set. Do not configure `pima_host` alongside `serialport`.
+
+```yaml
+log_level: WARNING
+login: "<installer-code>"
+serialport: "/dev/serial/by-id/<serial-device>"
+zones: "32"
+mqtt_discovery_max_zone: 8
+mqtt_host: core-mosquitto
+mqtt_port: 1883
+mqtt_user: "<broker-user>"
+mqtt_pass: "<broker-password>"
+mqtt_topic: pima_alarm
+mqtt_discovery_prefix: homeassistant
+mqtt_tls: false
+allow_insecure_mqtt: true
+allow_remote_disarm: false
+http_enabled: false
+```
+
+Keep the installer code quoted to preserve leading zeroes. The two MQTT
+switches above are both required for plaintext. Port 1883 alone does not
+disable TLS. Check the permissions below before starting PIMA. Verify the
+diagnostic timestamp and zone changes before relying on any automations.
+
 ## MQTT discovery and retained state
 
 Allow the bridge to publish and Home Assistant to subscribe to the new

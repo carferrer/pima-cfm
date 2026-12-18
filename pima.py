@@ -39,6 +39,10 @@ class Error(Exception):
   pass
 
 
+class CommandCancelled(Error):
+  """A pending command was cancelled before transmission."""
+
+
 class GarbageInputError(Error):
   """Error class when PIMA alarm reports garbage."""
   pass
@@ -285,12 +289,18 @@ class Alarm(object):
     data['command ack'] = bool(flags & 1 << 1)
     return data
 
-  def arm(self, mode: Arm, partitions: Partitions) -> Status:
+  def arm(self, mode: Arm, partitions: Partitions, *,
+          can_send: typing.Optional[typing.Callable[[], bool]] = None) -> Status:
     """Arms (or disarms) the provided alarm partitions."""
     if not isinstance(mode, Arm) or not partitions or any(
         type(p) is not int or not 1 <= p <= 16 for p in partitions):
       raise Error('Invalid mode or partitions.')
     self._read_message()
+    # The initial read can block. If the command expired meanwhile, finish
+    # the exchange with the normal idle acknowledgement, never OPEN/CLOSE.
+    if can_send is not None and not can_send():
+      self._send_message(self._Message.STATUS, self._Channel.IDLE)
+      raise CommandCancelled('Command cancelled before transmission.')
     address = sum(1 << (p - 1) for p in partitions).to_bytes(2, byteorder='little')
     self._send_message(self._Message.OPEN if mode == Arm.DISARM else self._Message.CLOSE,
                        self._Channel.SYSTEM,

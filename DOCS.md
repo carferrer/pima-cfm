@@ -13,6 +13,9 @@ It is separate from the optional remote command code and HTTP authorization toke
 
 ## Configuration
 
+For serial installations upgrading from 2026.09.02 on an isolated network,
+see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-20260902-with-local-mqtt-and-no-tls).
+
 | Option | Default / purpose |
 | --- | --- |
 | login | Required installer code, 4-6 ASCII digits; kept as a string |

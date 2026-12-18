@@ -2,8 +2,10 @@
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 import json
+import queue
+import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import jinja2
 import pytest
@@ -238,10 +240,91 @@ def test_arm_result_does_not_overwrite_newer_intermediate_status(rig, monkeypatc
     monkeypatch.setattr(r.bridge._alarm, 'arm', command)
     r.feed(r.system(opened=1, mode=2), r.outputs(1))
     result = r.bridge.arm(pima.Arm.HOME1, {1})
-    command.assert_called_once_with(pima.Arm.HOME1, {1})
+    command.assert_called_once_with(pima.Arm.HOME1, {1}, can_send=ANY)
     assert result['partitions'][1] == 'home1'
     assert result['open zones'] == {1}
     assert result['outputs'] == {0}
+
+
+@pytest.fixture
+def queued(rig, monkeypatch):
+    """Start with a healthy session and a single pending command."""
+    r = rig
+    r.feed(r.system(mode=0), r.outputs())
+    r.bridge._poll()
+    r.events.clear()
+    commands = queue.Queue(maxsize=8)
+    stop = threading.Event()
+    monkeypatch.setattr(server, '_commands', commands)
+    monkeypatch.setattr(server, '_stop', stop)
+    monkeypatch.setattr(server, '_command_limit', server.RateLimit(30, 60))
+    done = commands.task_done
+
+    def finish():
+        done()
+        stop.set()
+
+    monkeypatch.setattr(commands, 'task_done', finish)
+    server.enqueue_command({'command': 'arm', 'mode': 'full_arm'})
+    return r
+
+
+@pytest.mark.parametrize('wait,expected', [(1.25, True), (2.99, True), (3, False), (4, False)])
+def test_queue_and_poll_share_dispatch_deadline(queued, monkeypatch, wait, expected):
+    r = queued
+    r.advance(2)  # Already spent part of the five seconds in the queue.
+    lock = Mock()
+
+    def acquire(timeout):
+        r.advance(min(wait, timeout))
+        return wait <= timeout
+
+    lock.acquire.side_effect = acquire
+    monkeypatch.setattr(r.bridge, '_alarm_lock', lock)
+    r.feed(r.system(mode=0), r.system(mode=1), r.outputs())
+    server.command_worker()
+    lock.acquire.assert_called_once_with(timeout=3)
+    assert lock.release.call_count == int(wait <= 3)
+    assert r.values('send').count(b'\x19\x01') == int(expected)
+    assert r.bridge.is_available()
+    if expected:
+        # The response may finish after the deadline. Never send the command again.
+        assert r.bridge.get_status()['partitions'][1] == 'full_arm'
+    else:
+        assert not r.values('send')
+
+
+@pytest.mark.parametrize('cancel', ['expire', 'stop', 'offline'])
+def test_cancel_during_initial_read_never_sends_physical_command(queued, monkeypatch, cancel):
+    r = queued
+    alarm = r.bridge._alarm
+    r.feed(r.system(mode=0))
+    read = alarm._read_message
+
+    def slow_read():
+        msg = read()
+        if cancel == 'expire':
+            r.advance(server.COMMAND_TTL)
+        elif cancel == 'stop':
+            server._stop.set()
+        else:
+            r.bridge._invalidate()
+        return msg
+
+    monkeypatch.setattr(alarm, '_read_message', slow_read)
+    server.command_worker()
+    assert r.values('send') == [b'\x05\x00']  # Idle acknowledgement only
+    assert not r.bridge._alarm_lock.locked()
+    assert r.bridge.is_available() == (cancel != 'offline')
+
+
+def test_missing_reply_after_dispatch_is_never_retried(queued):
+    r = queued
+    r.feed(r.system(mode=0))
+    server.command_worker()
+    assert r.values('send').count(b'\x19\x01') == 1
+    assert not r.bridge.is_available()
+    assert not r.bridge._alarm_lock.locked()
 
 
 def test_plain_mqtt_client_with_explicit_local_exception(rig):
