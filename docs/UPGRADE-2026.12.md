@@ -80,6 +80,8 @@ diagnostic timestamp and zone changes before relying on any automations.
 
 ## MQTT discovery and retained state
 
+Check the [panel migration](#panel-discovery-migration) before first startup.
+
 Allow the bridge to publish and Home Assistant to subscribe to the new
 `<mqtt_topic>/zones` and `<mqtt_topic>/last_success` topics. Keep the existing
 status, availability, command and discovery permissions. Open and alarming
@@ -91,6 +93,51 @@ Verify that the diagnostic timestamp advances while zones are unchanged,
 and that an output timeout makes the panel unavailable without clearing a
 triggered alarm. On rollback, restore the previous discovery configuration
 and remove only the new sensor's discovery and retained data if appropriate.
+
+## Panel discovery migration
+
+The panel returns to its original topic. The table shows the default discovery
+prefix. Substitute your configured `mqtt_discovery_prefix` in both paths.
+
+| Use | Topic |
+|---|---|
+| Keep | `homeassistant/alarm_control_panel/pima_alarm/config` |
+| Obsolete duplicate | `homeassistant/alarm_control_panel/pima_alarm/pima_alarm/config` |
+
+The bridge keeps `unique_id: pima_alarm`, device identifiers, state and command
+topics, availability and zone identities. Preserve your existing prefixes.
+Do not delete the entity, its device or the integration. A live empty discovery
+message can remove an entity from Home Assistant's registry. The bridge cannot
+tell which discovery topic Home Assistant currently owns.
+
+1. Before upgrading, back up the registry with a private Home Assistant backup,
+   the add-on options and the two retained discovery records. Record the panel's
+   entity ID and customizations. Stop conflicting discovery publishers, including
+   overrides that run at startup or after a restart.
+2. Check retained records using a read-only broker client. When the duplicate
+   is absent, leave `cleanup_legacy_panel: false`. When it belongs to a different
+   device, stop and resolve the prefix conflict. Never clear a shared prefix.
+3. For an existing duplicate, keep the broker running and disconnect Home
+   Assistant Core and other discovery consumers during maintenance. Ensure
+   the broker will not queue discovery deletes for replay to those consumers.
+   Keep the alarm operable locally. The add-on does not enforce this isolation.
+4. Temporarily grant the bridge read and write access to exactly the two
+   discovery topics above and start the updated bridge with
+   `cleanup_legacy_panel: true`. It publishes the original configuration first.
+   It clears only the duplicate after reading both retained messages back
+   within 15 seconds, checking the replacement bytes, panel and device IDs,
+   and state, command and availability topics. A missing or mismatched record
+   leaves the duplicate alone. Publisher access must be exclusive during this
+   step because MQTT has no atomic compare-and-delete.
+5. Verify independently with a new subscription that only the original panel
+   configuration is retained. If the duplicate remains, check permissions and
+   identities before retrying. Restore `cleanup_legacy_panel: false`, remove
+   temporary permissions and restart the add-on before reconnecting consumers.
+6. Verify one panel with the recorded entity ID and customizations, the same
+   zones and the expected notification policy after reconnection. For rollback
+   keep consumers disconnected while restoring the previous image, options
+   and backed-up discovery records. Never publish an empty payload to the
+   active panel while consumers are connected.
 
 ## External alerts
 
@@ -110,11 +157,8 @@ trigger_from_outputs: false
 - The external template also accepts plain `arming` and `disarming`. Text
   events are transient. The next valid panel snapshot (including a reconnect)
   restores the partition state. A status message cannot operate the alarm.
-- Check for previous discovery publishers before switching. Keep the existing
-  bridge topic `<mqtt_discovery_prefix>/alarm_control_panel/pima_alarm/pima_alarm/config`
-  and unique ID `pima_alarm`. Back up and retire conflicting overrides, including
-  any retained configuration on the shorter `.../alarm_control_panel/pima_alarm/config`
-  path, during migration. The bridge never deletes another publisher's panel.
+- Use the [original panel discovery topic](#panel-discovery-migration).
+  Disable old discovery overrides before switching publishers.
 - Compare `outputs` and `alarmed zones` in the same `/status` snapshot with
   the automation's decision. A physical alarm alone will no longer generate
   `triggered` in external mode, even if the automation is offline. Verify both

@@ -22,6 +22,7 @@ see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-202
 | zones | 32; supported values are 32, 96 and 144 |
 | poll_outputs | true. Read physical outputs after each SYSTEM poll and arm/disarm response. |
 | trigger_from_outputs | true. Use outputs 0 and 1 for the MQTT panel's triggered state when polled. |
+| cleanup_legacy_panel | false. Temporary, verified [duplicate discovery cleanup](docs/UPGRADE-2026.12.md#panel-discovery-migration) with discovery consumers disconnected. |
 | serialport | Explicit serial device, or autodetect only when exactly one exists |
 | pima_host / pima_port | Alternative Ethernet connection; port defaults to 10001 |
 | mqtt_host / mqtt_port | core-mosquitto / 8883 |
@@ -67,6 +68,11 @@ retained on <mqtt_topic>/status and <mqtt_topic>/LWT. Home Assistant discovery
 publishes the required command template, including REMOTE_CODE when applicable.
 The actual command code is never included in discovery. Never grant other IoT
 clients write access to command, status, availability or discovery topics.
+
+The panel uses `<mqtt_discovery_prefix>/alarm_control_panel/pima_alarm/config`.
+Before upgrading check for a retained duplicate and follow the
+[panel migration guide](docs/UPGRADE-2026.12.md#panel-discovery-migration).
+Normal reconnects never clear either panel topic.
 
 ### Readings and availability
 

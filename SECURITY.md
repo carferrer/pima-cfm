@@ -47,7 +47,11 @@ In external alert mode only, the trusted automation also needs publish access
 to the exact status topic for non-retained events. This permission can spoof
 panel state and alerts. Restrict it to a trusted publisher, avoid wildcard
 grants, and keep it separate from command and discovery permissions.
-Account for existing retained discovery topics when migrating ACLs. Do not
+During [panel migration](docs/UPGRADE-2026.12.md#panel-discovery-migration)
+only, grant the bridge temporary read access to both exact panel discovery
+topics and write access to the obsolete duplicate as well as the original.
+Keep competing publishers and discovery consumers disconnected until retained
+records have been checked. Revoke the extra grants afterward. Do not
 paste a broad `readwrite #` rule into a shared broker.
 
 The legacy PIMA Ethernet protocol itself has no TLS support here. Isolate that

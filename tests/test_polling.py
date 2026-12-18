@@ -140,9 +140,132 @@ def test_discovery_and_sirens_remain_independent_of_zones(rig):
     assert r.values('lab/zones')[-1]['alarmed zones'] == [1]
 
 
+CANONICAL = 'ha/alarm_control_panel/pima_alarm/config'
+DUPLICATE = 'ha/alarm_control_panel/pima_alarm/pima_alarm/config'
+
+
+@pytest.fixture
+def discovery_broker(rig):
+    """Simulate retained MQTT storage and replay without running HA or a broker."""
+    client = server._mqtt_client
+    callbacks = {}
+    retained = {}
+    publications = []
+    client.message_callback_add.side_effect = callbacks.__setitem__
+    client.message_callback_remove.side_effect = callbacks.pop
+    client.subscribe.return_value = (server.mqtt.MQTT_ERR_SUCCESS, 1)
+
+    def publish(topic, payload, retain, qos=0):
+        assert retain
+        publications.append((topic, payload))
+        if payload:
+            retained[topic] = payload
+        else:
+            retained.pop(topic, None)
+        return SimpleNamespace(rc=server.mqtt.MQTT_ERR_SUCCESS)
+
+    def replay(topic, *, retain=True, dup=False):
+        if topic in retained and topic in callbacks:
+            msg = SimpleNamespace(topic=topic, payload=retained[topic], retain=retain, dup=dup)
+            callbacks[topic](client, None, msg)
+
+    client.publish.side_effect = publish
+    server.mqtt_publish_discovery()
+    old = json.loads(retained[CANONICAL])
+    old['supported_features'].append('trigger')
+    old['value_template'] = 'previous template'
+    retained[DUPLICATE] = server.to_json(old)
+    publications.clear()
+    return SimpleNamespace(retained=retained, publications=publications, replay=replay,
+                           callbacks=callbacks, client=client)
+
+
+def test_normal_reconnect_only_refreshes_original_panel_topic(rig, discovery_broker):
+    b = discovery_broker
+    before = b.retained[DUPLICATE]
+    rig.reconnect()
+    assert b.retained[DUPLICATE] == before
+    assert [t for t, _ in b.publications if '/alarm_control_panel/' in t] == [CANONICAL]
+    assert not b.callbacks
+    b.client.subscribe.assert_called_once_with('lab/command', qos=0)
+
+
+@pytest.mark.parametrize('first,second', [(CANONICAL, DUPLICATE), (DUPLICATE, CANONICAL)])
+def test_verified_cleanup_preserves_identity_and_existing_topics(rig, discovery_broker, first, second):
+    b = discovery_broker
+    old = json.loads(b.retained[DUPLICATE])
+    other = 'ha/alarm_control_panel/other/config'
+    b.retained[other] = b'unrelated'
+    server._settings.cleanup_legacy_panel = True
+    server._settings.trigger_from_outputs = False
+    rig.reconnect()
+    b.client.subscribe.assert_any_call([(CANONICAL, 1), (DUPLICATE, 1)])
+    b.client.subscribe.assert_any_call('lab/command', qos=0)
+    before = b.retained.copy()
+    b.replay(first)
+    assert b.retained == before
+    b.replay(second)
+    del before[DUPLICATE]
+    assert b.retained == before
+    assert not b.callbacks
+    b.client.publish.assert_any_call(DUPLICATE, payload=b'', qos=0, retain=True)
+    panel = json.loads(b.retained[CANONICAL])
+    for key in ('unique_id', 'device', 'state_topic', 'command_topic', 'availability_topic'):
+        assert panel[key] == old[key]
+    assert panel['unique_id'] == 'pima_alarm'
+    assert render_panel(panel, 'triggered') == 'triggered'
+    assert render_panel(panel, {'partitions': {'1': 'home1'}, 'outputs': [0]}) == 'armed_home'
+    for sensor in ('pima_alarm_zone_1_open', 'pima_alarm_zone_1_alarming'):
+        cfg = json.loads(b.retained[f'ha/binary_sensor/{sensor}/pima_alarm/config'])
+        assert cfg['unique_id'] == sensor and cfg['state_topic'] == 'lab/zones'
+    diag = json.loads(b.retained['ha/sensor/pima_alarm_last_success/pima_alarm/config'])
+    assert diag['unique_id'] == 'pima_alarm_last_success'
+    rig.reconnect()
+    b.replay(CANONICAL)
+    b.replay(DUPLICATE)
+    assert [v for topic, v in b.publications if topic == DUPLICATE] == [b'']
+    assert all(v for topic, v in b.publications if topic == CANONICAL)
+
+
+@pytest.mark.parametrize('problem', [
+    'not_retained', 'dup', 'changed', 'invalid', 'expired', 'reconnect',
+    'unique_id', 'state_topic', 'command_topic', 'availability_topic', 'device',
+    'no_read_access', 'publish_failed', 'absent',
+])
+def test_unverified_discovery_never_clears_duplicate(rig, discovery_broker, problem):
+    b = discovery_broker
+    server._settings.cleanup_legacy_panel = True
+    if problem == 'no_read_access':
+        b.client.subscribe.return_value = (server.mqtt.MQTT_ERR_NO_CONN, None)
+    if problem == 'publish_failed':
+        b.client.publish.side_effect = lambda *a, **k: SimpleNamespace(rc=server.mqtt.MQTT_ERR_NO_CONN)
+    rig.reconnect()
+    if problem in ('no_read_access', 'publish_failed'):
+        assert not b.callbacks
+    if problem == 'changed':
+        b.retained[CANONICAL] = b'{}'
+    if problem == 'absent':
+        del b.retained[CANONICAL]
+    b.replay(CANONICAL)
+    if problem == 'reconnect':
+        rig.reconnect()
+    if problem == 'expired':
+        rig.advance(16)
+    if problem == 'invalid':
+        b.retained[DUPLICATE] = b'{bad json'
+    if problem in ('unique_id', 'state_topic', 'command_topic', 'availability_topic', 'device'):
+        old = json.loads(b.retained[DUPLICATE])
+        old[problem] = 'unrelated'
+        b.retained[DUPLICATE] = server.to_json(old)
+    b.replay(DUPLICATE, retain=problem != 'not_retained', dup=problem == 'dup')
+    assert DUPLICATE in b.retained
+    assert all(topic != DUPLICATE for topic, _ in b.publications)
+    assert not rig.values('send')
+
+
 def panel_config(r):
     server.mqtt_publish_discovery()
-    return r.values('ha/alarm_control_panel/pima_alarm/pima_alarm/config')[-1]
+    return r.values(CANONICAL)[-1]
 
 
 def render_panel(config, payload):

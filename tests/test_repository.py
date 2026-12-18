@@ -45,6 +45,11 @@ def test_output_options_are_independent_and_preserve_legacy_defaults():
     config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
     options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
     legacy = Settings.from_dict(options)
+    assert legacy.cleanup_legacy_panel is False
+    assert config['options']['cleanup_legacy_panel'] is False
+    assert config['schema']['cleanup_legacy_panel'] == 'bool?'
+    with pytest.raises(ValueError):
+        Settings.from_dict({**options, 'cleanup_legacy_panel': 'true'})
     for name in ('poll_outputs', 'trigger_from_outputs'):
         assert getattr(legacy, name) is True
         assert config['options'][name] is True

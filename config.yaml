@@ -30,6 +30,7 @@ options:
   zones: "32"
   poll_outputs: true
   trigger_from_outputs: true
+  cleanup_legacy_panel: false
   mqtt_discovery_max_zone: 8
   mqtt_host: "core-mosquitto"
   mqtt_port: 8883
@@ -45,6 +46,7 @@ schema:
   zones: "list(32|96|144)?"
   poll_outputs: "bool?"
   trigger_from_outputs: "bool?"
+  cleanup_legacy_panel: "bool?"
   mqtt_discovery_max_zone: "int(0,144)"
   mqtt_host: "str?"
   mqtt_port: "port?"

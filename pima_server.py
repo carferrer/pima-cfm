@@ -552,6 +552,67 @@ def panel_template(settings):
     )
 
 
+def _check_old_panel(client, canonical, legacy, expected):
+    """Opt-in maintenance only, with discovery consumers disconnected.
+
+    Read the specific retained records back from the broker. A local publish
+    result or PUBACK alone cannot establish that the replacement was stored.
+    Each clean-session reconnect installs a fresh check.
+    """
+    deadline = time.monotonic() + 15
+    pending = {canonical, legacy}
+
+    def stop():
+        pending.clear()
+        for topic in (canonical, legacy):
+            client.message_callback_remove(topic)
+        client.unsubscribe([canonical, legacy])
+
+    def inspect_record(client, userdata, message):
+        if not pending:
+            return
+        valid = (message.retain and not message.dup and message.topic in pending
+                 and time.monotonic() < deadline)
+        if valid and message.topic == canonical:
+            valid = message.payload == expected
+        elif valid:
+            valid = _same_panel(message.payload, expected)
+        if not valid:
+            stop()
+            logging.warning('Panel discovery cleanup skipped: retained records not verified.')
+            return
+        pending.remove(message.topic)
+        if not pending:
+            stop()
+            # QoS 0 prevents Paho replaying a deletion after a reconnect.
+            # A retry must first recheck both records in the new session.
+            result = client.publish(legacy, payload=b'', qos=0, retain=True)
+            if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                logging.warning('Could not queue legacy panel cleanup.')
+
+    for topic in (canonical, legacy):
+        client.message_callback_add(topic, inspect_record)
+    rc, _ = client.subscribe([(canonical, 1), (legacy, 1)])
+    if rc != mqtt.MQTT_ERR_SUCCESS:
+        stop()
+        logging.warning('Could not check retained panel discovery.')
+
+
+def _same_panel(payload, expected):
+    """Accept only the previous bridge's identity and exact MQTT endpoints."""
+    if not payload or len(payload) > 16384:
+        return False
+    try:
+        old = json.loads(payload)
+        new = json.loads(expected)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(old, dict) and isinstance(old.get('device'), dict)
+            and old['device'].get('identifiers') == new['device']['identifiers']
+            and all(old.get(key) == new[key] for key in
+                    ('unique_id', 'state_topic', 'command_topic', 'availability_topic')))
+
+
 def mqtt_publish_discovery() -> None:
   if _mqtt_client:
     device_info = {
@@ -609,9 +670,12 @@ def mqtt_publish_discovery() -> None:
           '{{ {"command": "arm", "mode": action, "code": code} | tojson }}')
     alarm_config['retain'] = False
     alarm_config['qos'] = 0
-    _mqtt_client.publish(_mqtt_topics['discovery'].format('alarm_control_panel/pima_alarm'),
-                         payload=to_json(alarm_config),
-                         retain=True)
+    canonical = _mqtt_topics['discovery'].format('alarm_control_panel')
+    panel_payload = to_json(alarm_config)
+    publication = _mqtt_client.publish(canonical, payload=panel_payload, retain=True)
+    if _settings.cleanup_legacy_panel and publication.rc == mqtt.MQTT_ERR_SUCCESS:
+      legacy = _mqtt_topics['discovery'].format('alarm_control_panel/pima_alarm')
+      _check_old_panel(_mqtt_client, canonical, legacy, panel_payload)
     for i in range(1, min(_settings.mqtt_discovery_max_zone, _settings.zones) + 1):
       old_open_topic = os.path.join(_settings.mqtt_discovery_prefix,
                                     'binary_sensor', f'open_zone_{i}', 'pima_alarm', 'config')
