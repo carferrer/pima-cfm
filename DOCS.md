@@ -63,5 +63,24 @@ publishes the required command template, including REMOTE_CODE when applicable.
 The actual command code is never included in discovery. Never grant other IoT
 clients write access to command, status, availability or discovery topics.
 
+### Readings and availability
+
+The following retained topics are relative to `mqtt_topic`. Grant the bridge
+write access and Home Assistant read access before upgrading.
+
+| Topic | What it reports |
+|---|---|
+| `/zones` | Open and alarmed zones from each changed, authenticated SYSTEM sample, including samples received while waiting for outputs. |
+| `/status` | The latest complete sample with verified outputs. The alarm panel reports `triggered` while output 0 or 1 is active. |
+| `/last_success` | UTC timestamp of the most recent valid SYSTEM reading, even without state changes. |
+| `/LWT` | Availability of the complete alarm state. Missing outputs or a sample aged 15 seconds makes it unavailable. |
+
+The diagnostic sensor **Última lectura correcta** remains visible during a
+panel outage. It measures communication with the panel, not the age of the
+last change or confirmation of siren state. A successful SYSTEM read can
+advance it even if the subsequent output read fails. Reconnection replays
+the original time. Consider excluding this frequent diagnostic from Recorder
+history if storage is limited.
+
 Use the [local verification instructions](docs/UPGRADE-2026.12.md#local-verification)
 before proposing changes. Hardware validation remains a separate maintenance task.

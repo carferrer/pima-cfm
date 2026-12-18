@@ -41,6 +41,20 @@ the migration and a maintenance window have been reviewed. The add-on declares
    the prior discovery configuration, and keep network/ACL containment in place.
    A rollback restores the old software's vulnerabilities.
 
+## MQTT discovery and retained state
+
+Allow the bridge to publish and Home Assistant to subscribe to the new
+`<mqtt_topic>/zones` and `<mqtt_topic>/last_success` topics. Keep the existing
+status, availability, command and discovery permissions. Open and alarming
+zone sensors keep their discovery paths and unique IDs. Discovery now reads
+their values from `/zones` so they can update before the output response.
+Manual subscribers to `/status` still receive complete snapshots only.
+
+Verify that the diagnostic timestamp advances while zones are unchanged,
+and that an output timeout makes the panel unavailable without clearing a
+triggered alarm. On rollback, restore the previous discovery configuration
+and remove only the new sensor's discovery and retained data if appropriate.
+
 ## Other compatibility changes
 
 - Command partitions are a JSON array of unique integers from 1 to 16; strings,

@@ -36,7 +36,8 @@ problems through a private channel agreed with the maintainer.
 
 Use separate accounts for the bridge and Home Assistant. Deny anonymous access.
 For the default topic prefix, the bridge may read `pima_alarm/command`, write
-`pima_alarm/status` and `pima_alarm/LWT`, and publish only its own discovery
+`pima_alarm/status`, `pima_alarm/zones`, `pima_alarm/last_success` and
+`pima_alarm/LWT`, and publish only its own discovery
 configuration topics. Home Assistant may write `pima_alarm/command` and read
 the state, availability and discovery topics. Other IoT clients must have no
 write permission on those topics, including state/discovery spoofing paths.

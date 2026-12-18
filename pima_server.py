@@ -25,6 +25,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import argparse
 from collections import deque
 import copy
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
 import json
@@ -170,6 +171,9 @@ class AlarmServer(threading.Thread):
         self._status_lock = threading.Lock()
         self._status = None
         self._last_success = 0
+        self._zones = None
+        self._last_read = None
+        self._online = None
         self._halt = threading.Event()
 
     def stop(self):
@@ -180,33 +184,91 @@ class AlarmServer(threading.Thread):
             self._alarm._close()
             self._alarm = None
 
+    def _fresh(self):
+        # Called with _status_lock held. Only a complete sample authorizes commands.
+        return self._status is not None and time.monotonic() - self._last_success < STATUS_TTL
+
+    def _availability(self, available):
+        if self._online != available:
+            mqtt_publish_availability(available)
+            self._online = available
+
     def _invalidate(self):
         with self._status_lock:
-            self._status = None
+            self._status = self._zones = None
             self._last_success = 0
-        mqtt_publish_availability(False)
+            self._availability(False)
+
+    def check_availability(self):
+        with self._status_lock:
+            if not self._fresh():
+                self._availability(False)
+
+    def republish(self):
+        """Serialize MQTT reconnects with polling. Never timestamp a cached sample anew."""
+        with self._status_lock:
+            self._online = None
+            self._availability(False)
+            if self._last_read is not None:
+                mqtt_publish_read(self._last_read)
+            if self._fresh():
+                if self._zones is not None:
+                    mqtt_publish_zones(self._zones)
+                mqtt_publish_status(self._status)
+                self._availability(True)
 
     def is_available(self):
         with self._status_lock:
-            return self._status is not None and time.monotonic() - self._last_success < STATUS_TTL
+            return self._fresh()
 
     def get_status(self):
         with self._status_lock:
-            if self._status is None or time.monotonic() - self._last_success >= STATUS_TTL:
+            if not self._fresh():
                 raise pima.Error('Alarm status unavailable.')
             return copy.deepcopy(self._status)
 
-    def _set_status(self, status, outputs):
+    def _set_status(self, status, outputs, sampled_at=None):
         if not status.get('logged in') or 'partitions' not in status:
             raise pima.Error('Unauthenticated or incomplete alarm status.')
         status = copy.deepcopy(status)
         status['outputs'] = set(outputs)
         with self._status_lock:
-            changed = self._status != status
+            changed = not self._fresh() or self._status != status
             self._status = status
-            self._last_success = time.monotonic()
-        if changed:
-            mqtt_publish_status(status)
+            self._last_success = time.monotonic() if sampled_at is None else sampled_at
+            if not self._fresh():
+                self._availability(False)
+                return
+            # A broker may have restarted while the previous sample was stale.
+            # Restore even unchanged zones before declaring the panel online.
+            if self._online is False and self._zones is not None:
+                mqtt_publish_zones(self._zones)
+            if changed:
+                mqtt_publish_status(status)
+            self._availability(True)
+
+    def _read_outputs(self, status):
+        # Never combine new zones with guessed or cached siren bits. The two
+        # zone entities can update independently of the complete panel snapshot.
+        def observe(sample):
+            nonlocal status, sampled_at
+            if not sample.get('logged in') or not sample.get('partitions'):
+                raise pima.Error('Unauthenticated or incomplete alarm status.')
+            status = sample
+            sampled_at = time.monotonic()
+            timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+            zones = {key: sample[key] for key in ('open zones', 'alarmed zones')}
+            with self._status_lock:
+                if self._zones != zones:
+                    self._zones = zones
+                    mqtt_publish_zones(zones)
+                self._last_read = timestamp
+                mqtt_publish_read(timestamp)
+
+        sampled_at = None
+        observe(status)
+        outputs = self._alarm.get_outputs(on_status=observe)
+        self._set_status(status, outputs, sampled_at)
 
     def _poll(self):
         if self._alarm is None:
@@ -221,7 +283,7 @@ class AlarmServer(threading.Thread):
             status = self._alarm.login(_settings.login)
         if not status.get('logged in'):
             raise pima.Error('Alarm login failed.')
-        self._set_status(status, self._alarm.get_outputs())
+        self._read_outputs(status)
 
     def run(self):
         delay = 1
@@ -250,7 +312,7 @@ class AlarmServer(threading.Thread):
             if self._alarm is None or not self.is_available():
                 raise pima.Error('Alarm unavailable.')
             status = self._alarm.arm(mode, parts)
-            self._set_status(status, self._alarm.get_outputs())
+            self._read_outputs(status)
             return self.get_status()
         except pima.Error:
             self._invalidate()
@@ -397,15 +459,10 @@ def mqtt_on_connect(client, userdata, flags, reason_code, properties):
     if reason_code.is_failure:
         logging.warning('MQTT connection refused.')
         return
-    mqtt_publish_availability(False)
+    if _pima_server is not None:
+        _pima_server.republish()
     mqtt_publish_discovery()
     client.subscribe(_mqtt_topics['sub'], qos=0)
-    if _pima_server is not None:
-        try:
-            mqtt_publish_status(_pima_server.get_status())
-            mqtt_publish_availability(True)
-        except pima.Error:
-            pass
 
 
 def mqtt_on_message(client, userdata, message):
@@ -429,6 +486,16 @@ def mqtt_on_disconnect(client, userdata, disconnect_flags, reason_code, properti
     logging.warning('MQTT disconnected; automatic backoff will reconnect.')
 
 
+def mqtt_publish_zones(zones):
+    if _mqtt_client is not None:
+        _mqtt_client.publish(_mqtt_topics['zones'], payload=to_json(zones), retain=True)
+
+
+def mqtt_publish_read(timestamp):
+    if _mqtt_client is not None:
+        _mqtt_client.publish(_mqtt_topics['last_success'], payload=timestamp, retain=True)
+
+
 def mqtt_publish_status(status):
     if _mqtt_client is not None and isinstance(status, dict) and 'partitions' in status:
         _mqtt_client.publish(_mqtt_topics['pub'], payload=to_json(status), retain=True)
@@ -448,6 +515,16 @@ def mqtt_publish_discovery() -> None:
         'model': f'Hunter Pro 8{_settings.zones}',
         'name': 'PIMA Alarm',
     }
+    _mqtt_client.publish(
+        _mqtt_topics['discovery'].format('sensor/pima_alarm_last_success'),
+        payload=to_json({
+            'name': 'Última lectura correcta',
+            'unique_id': 'pima_alarm_last_success',
+            'device': device_info,
+            'device_class': 'timestamp',
+            'entity_category': 'diagnostic',
+            'state_topic': _mqtt_topics['last_success'],
+        }), retain=True)
     alarm_config = {
         'name':
             None,
@@ -511,7 +588,7 @@ def mqtt_publish_discovery() -> None:
           'device':
             device_info,
           'state_topic':
-              _mqtt_topics['pub'],
+              _mqtt_topics['zones'],
           'availability_topic':
               _mqtt_topics['lwt'],
           'payload_on':
@@ -530,7 +607,7 @@ def mqtt_publish_discovery() -> None:
           'device':
             device_info,
           'state_topic':
-              _mqtt_topics['pub'],
+              _mqtt_topics['zones'],
           'availability_topic':
               _mqtt_topics['lwt'],
           'payload_on':
@@ -609,6 +686,8 @@ def main(argv=None):
         if _settings.mqtt_host:
             _mqtt_topics = {
                 'pub': _settings.mqtt_topic + '/status',
+                'zones': _settings.mqtt_topic + '/zones',
+                'last_success': _settings.mqtt_topic + '/last_success',
                 'sub': _settings.mqtt_topic + '/command',
                 'lwt': _settings.mqtt_topic + '/LWT',
                 'discovery': _settings.mqtt_discovery_prefix + '/{}/pima_alarm/config',
@@ -636,12 +715,8 @@ def main(argv=None):
         if httpd is not None:
             http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
             http_thread.start()
-        previous = None
         while not _stop.wait(1):
-            available = _pima_server.is_alive() and _pima_server.is_available()
-            if available != previous:
-                mqtt_publish_availability(available)
-                previous = available
+            _pima_server.check_availability()
             if not _pima_server.is_alive():
                 logging.error('Alarm poller stopped unexpectedly.')
                 return 1

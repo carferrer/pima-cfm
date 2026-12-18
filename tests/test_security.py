@@ -23,6 +23,7 @@ def isolated(monkeypatch):
     monkeypatch.setattr(server, '_pima_server', Mock())
     monkeypatch.setattr(server, '_mqtt_topics', {
         'sub': 'test/command', 'pub': 'test/status', 'lwt': 'test/LWT',
+        'zones': 'test/zones', 'last_success': 'test/last_success',
         'discovery': 'homeassistant/{}/pima_alarm/config'})
     monkeypatch.setattr(server, '_commands', queue.Queue(maxsize=8))
     monkeypatch.setattr(server, '_stop', threading.Event())

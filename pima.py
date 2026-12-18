@@ -217,61 +217,7 @@ class Alarm(object):
             continue
           raise Error('Invalid status channel.')
 
-        if response[4:7] != b'\x02\x00\x00':
-          if attempt < max_retries - 1:
-            logging.debug('Invalid address, retrying...')
-            time.sleep(1)
-            continue
-          raise Error('Invalid status address.')
-
-        # Four zone blocks, 16 partitions, 6 discrete faults, 17 grouped
-        # fault bytes, 4 account bytes and one flags byte.
-        stride = self._ZONES_TO_ZONE_BYTES[self._zones]
-        if len(response) < 7 + 4 * stride + 16 + 6 + 17 + 4 + 1:
-          raise Error('Truncated status frame.')
-        zone_bytes = range(7, 7 + 5 * stride, stride)
-        zone_data = [response[i:i + self._zones // 8] for i in zone_bytes[:-1]]
-        data['open zones'] = self._parse_bytes(zone_data[0])
-        data['alarmed zones'] = self._parse_bytes(zone_data[1])
-        data['bypassed zones'] = self._parse_bytes(zone_data[2])
-        data['failed zones'] = self._parse_bytes(zone_data[3])
-
-        index = zone_bytes[-1]
-        data['partitions'] = {}
-        for partition, value in enumerate(response[index:index + 16], 1):
-          try:
-            data['partitions'][partition] = Arm(bytes([value])).name.lower()
-          except ValueError:
-            raise Error('Invalid partition state.') from None
-
-        index += 16
-        failures = self._parse_bytes(response[index:index + 6])
-        failures = {self._DISCRETE_FAILURES[failure] for failure in failures}
-
-        index += 6
-        for fail_type, count in (('Keypad %d Failure', 1), ('Keypad %d Tamper', 1),
-                                 ('Zone Expander %d Failure', 2), ('Zone Expander %d Tamper', 2),
-                                 ('Zone Expander %d Low Voltage',
-                                  2), ('Zone Expander %d AC Failure',
-                                       2), ('Zone Expander %d Low Battery',
-                                            2), ('Out Expander %d Failure', 1),
-                                 ('Out Expander %d Tamper', 1), ('Out Expander %d Low Voltage', 1),
-                                 ('Out Expander %d AC Failure', 1), ('Out Expander %d Low Battery',
-                                                                     1)):
-          clustered_failures = self._parse_bytes(response[index:index + count])
-          for failure in clustered_failures:
-            failures.add(fail_type % failure)
-          index += count
-
-        if failures:
-          data['failures'] = failures
-
-        # Skip ID Account
-        index += 4
-        flags = response[index]
-        data['logged in'] = bool(flags & 1 << 0)
-        data['command ack'] = bool(flags & 1 << 1)
-        return data
+        return self._decode_system(response)
 
       except (GarbageInputError, Error) as e:
         if attempt < max_retries - 1:
@@ -281,6 +227,63 @@ class Alarm(object):
         raise
 
     raise Error('Failed to get status after {} attempts'.format(max_retries))
+
+  def _decode_system(self, response: bytes) -> Status:
+    """Decode a CRC-checked SYSTEM frame, including one interleaved with OUTPUTS."""
+    if response[2:4] != self._Message.STATUS.value + self._Channel.SYSTEM.value:
+      raise Error('Invalid system status.')
+    data = Status({})
+    if response[4:7] != b'\x02\x00\x00':
+      raise Error('Invalid status address.')
+
+    # Four zone blocks, 16 partitions, 6 discrete faults, 17 grouped
+    # fault bytes, 4 account bytes and one flags byte.
+    stride = self._ZONES_TO_ZONE_BYTES[self._zones]
+    if len(response) < 7 + 4 * stride + 16 + 6 + 17 + 4 + 1:
+      raise Error('Truncated status frame.')
+    zone_bytes = range(7, 7 + 5 * stride, stride)
+    zone_data = [response[i:i + self._zones // 8] for i in zone_bytes[:-1]]
+    data['open zones'] = self._parse_bytes(zone_data[0])
+    data['alarmed zones'] = self._parse_bytes(zone_data[1])
+    data['bypassed zones'] = self._parse_bytes(zone_data[2])
+    data['failed zones'] = self._parse_bytes(zone_data[3])
+
+    index = zone_bytes[-1]
+    data['partitions'] = {}
+    for partition, value in enumerate(response[index:index + 16], 1):
+      try:
+        data['partitions'][partition] = Arm(bytes([value])).name.lower()
+      except ValueError:
+        raise Error('Invalid partition state.') from None
+
+    index += 16
+    failures = self._parse_bytes(response[index:index + 6])
+    failures = {self._DISCRETE_FAILURES[failure] for failure in failures}
+
+    index += 6
+    for fail_type, count in (('Keypad %d Failure', 1), ('Keypad %d Tamper', 1),
+                             ('Zone Expander %d Failure', 2), ('Zone Expander %d Tamper', 2),
+                             ('Zone Expander %d Low Voltage',
+                              2), ('Zone Expander %d AC Failure',
+                                   2), ('Zone Expander %d Low Battery',
+                                        2), ('Out Expander %d Failure', 1),
+                             ('Out Expander %d Tamper', 1), ('Out Expander %d Low Voltage', 1),
+                             ('Out Expander %d AC Failure', 1), ('Out Expander %d Low Battery',
+                                                                 1)):
+      clustered_failures = self._parse_bytes(response[index:index + count])
+      for failure in clustered_failures:
+        failures.add(fail_type % failure)
+      index += count
+
+    if failures:
+      data['failures'] = failures
+
+    # Skip ID Account
+    index += 4
+    flags = response[index]
+    data['logged in'] = bool(flags & 1 << 0)
+    data['command ack'] = bool(flags & 1 << 1)
+    return data
 
   def arm(self, mode: Arm, partitions: Partitions) -> Status:
     """Arms (or disarms) the provided alarm partitions."""
@@ -311,17 +314,28 @@ class Alarm(object):
       raise Error('Invalid zone address.')
     return Zones(self._parse_bytes(response[7:]))
 
-  def get_outputs(self) -> Outputs:
-    """Gets the currently alarming outputs."""
-    self._send_message(self._Message.READ, self._Channel.OUTPUTS, address=b'\x00\x00')
-    response = self._read_message()
-    if response and response[3:4] == self._Channel.SYSTEM.value:
+  def get_outputs(self, on_status: typing.Optional[typing.Callable[[Status], None]] = None) -> Outputs:
+    """Read sirens with one bounded retry, forwarding any newer system sample."""
+    for attempt in range(2):
       self._send_message(self._Message.READ, self._Channel.OUTPUTS, address=b'\x00\x00')
       response = self._read_message()
-      self._send_message(self._Message.STATUS, self._Channel.IDLE)
-    if not response:
+      if attempt:
+        self._send_message(self._Message.STATUS, self._Channel.IDLE)
+      if not response:
+        raise Error('Missing output response.')
+      if response[3:4] != self._Channel.SYSTEM.value:
+        break
+      status = self._decode_system(response)
+      if not status['logged in']:
+        raise Error('Session expired during output read.')
+      if on_status is not None:
+        on_status(status)
+    else:
       raise Error('Missing output response.')
-    if len(response) < 8 or response[2:3] != b'\x05' or response[3:4] != self._Channel.OUTPUTS.value:
+
+    # Hunter-Pro also replies to READ with WRITE (0x0f) on the output channel.
+    if (len(response) < 8 or response[3:4] != self._Channel.OUTPUTS.value
+        or response[2:3] not in (self._Message.STATUS.value, self._Message.WRITE.value)):
       raise Error('Invalid output response.')
     if response[4:7] != b'\x02\x00\x00':
       raise Error('Invalid output address.')
