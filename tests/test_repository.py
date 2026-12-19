@@ -41,6 +41,19 @@ def test_addon_has_safe_defaults_and_no_config_write_mount():
         assert config['schema'][name].startswith('password')
 
 
+def test_session_keepalive_option():
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    name = 'session_keepalive_interval'
+    options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
+    assert Settings.from_dict(options).session_keepalive_interval == config['options'][name] == 0
+    assert config['schema'][name] == 'int(0,3600)?'
+    for value in (0, 60, 480, 3600):
+        assert Settings.from_dict({**options, name: value}).session_keepalive_interval == value
+    for invalid in (-1, 1, 59, 3601, True, 480.0, '480'):
+        with pytest.raises(ValueError):
+            Settings.from_dict({**options, name: invalid})
+
+
 def test_output_options_are_independent_and_preserve_legacy_defaults():
     config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
     options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
@@ -70,11 +83,16 @@ def test_versions_and_optional_panel_switches():
     assert f"version='{pima_server.VERSION}'" in (ROOT / 'setup.py').read_text(encoding='utf-8')
     assert f"ARG BUILD_VERSION={pima_server.VERSION}" in (ROOT / 'Dockerfile').read_text()
     options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
-    for name in ('show_arm_home', 'show_arm_night', 'show_arm_away'):
+    enabled = ('show_arm_home', 'show_arm_night', 'show_arm_away')
+    disabled = ('show_arm_vacation', 'show_arm_custom_bypass', 'show_trigger')
+    labels = yaml.safe_load((ROOT / 'translations/es.yaml').read_text(encoding='utf-8'))
+    for name in enabled + disabled:
+        default = name in enabled
         assert config['schema'][name] == 'bool?'
-        assert config['options'][name] is True
-        assert getattr(Settings.from_dict(options), name) is True
-        assert getattr(Settings.from_dict({**options, name: False}), name) is False
+        assert config['options'][name] is default
+        assert getattr(Settings.from_dict(options), name) is default
+        assert getattr(Settings.from_dict({**options, name: not default}), name) is not default
+        assert labels['configuration'][name]['description']
         with pytest.raises(ValueError):
             Settings.from_dict({**options, name: 'false'})
 

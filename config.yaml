@@ -1,5 +1,5 @@
 name: "PIMA Alarms"
-version: "2026.12.20"
+version: "2026.12.20.02"
 breaking_versions:
   - "2026.12.06"
 slug: "pima"
@@ -29,11 +29,15 @@ options:
   login: null
   zones: "32"
   poll_outputs: true
+  session_keepalive_interval: 0
   trigger_from_outputs: true
   cleanup_legacy_panel: false
   show_arm_home: true
   show_arm_night: true
   show_arm_away: true
+  show_arm_vacation: false
+  show_arm_custom_bypass: false
+  show_trigger: false
   mqtt_discovery_max_zone: 8
   mqtt_host: "core-mosquitto"
   mqtt_port: 8883
@@ -48,11 +52,15 @@ schema:
   login: "password"
   zones: "list(32|96|144)?"
   poll_outputs: "bool?"
+  session_keepalive_interval: "int(0,3600)?"
   trigger_from_outputs: "bool?"
   cleanup_legacy_panel: "bool?"
   show_arm_home: "bool?"
   show_arm_night: "bool?"
   show_arm_away: "bool?"
+  show_arm_vacation: "bool?"
+  show_arm_custom_bypass: "bool?"
+  show_trigger: "bool?"
   mqtt_discovery_max_zone: "int(0,144)"
   mqtt_host: "str?"
   mqtt_port: "port?"

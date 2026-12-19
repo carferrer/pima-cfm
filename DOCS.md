@@ -22,6 +22,25 @@ Home Assistant controls translated labels and their order. Some releases
 keep earlier actions until the MQTT integration is reloaded. Plan a
 maintenance window for that step, as it affects all MQTT devices.
 
+The panel defaults to these six visibility settings:
+
+```yaml
+show_arm_home: true
+show_arm_night: true
+show_arm_away: true
+show_arm_vacation: false
+show_arm_custom_bypass: false
+show_trigger: false
+```
+
+**Leave the last three off for normal use.** They are for previewing future
+buttons. The bridge has no matching physical commands. Pressing one sends a
+non-retained `panel_request` to the command topic without a code. The bridge
+logs a warning and takes no action. It never arms the panel, bypasses a zone,
+activates a siren or reports a new state for these requests. A request is not
+proof that the alarm is armed. `show_trigger` controls the button only.
+It does not change `triggered` detection or notifications.
+
 The MQTT device shows the bridge software version. The separate Supervisor
 device record may retain an older version until the Supervisor integration
 reloads. Check the installed version on the app's update entity.
@@ -36,6 +55,7 @@ see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-202
 | login | Required installer code, 4-6 ASCII digits; kept as a string |
 | zones | 32; supported values are 32, 96 and 144 |
 | poll_outputs | true. Read physical outputs after each SYSTEM poll and arm/disarm response. |
+| session_keepalive_interval | 0 disables the experiment. Otherwise 60–3600 seconds between serial probes, only when poll_outputs is false. |
 | trigger_from_outputs | true. Use outputs 0 and 1 for the MQTT panel's triggered state when polled. |
 | cleanup_legacy_panel | false. Temporary, verified [duplicate discovery cleanup](docs/UPGRADE-2026.12.md#panel-discovery-migration) with discovery consumers disconnected. |
 | serialport | Explicit serial device, or autodetect only when exactly one exists |
@@ -126,6 +146,34 @@ return `outputs: null` for unobserved outputs and `outputs: []` for verified ina
 
 See [external alerts](docs/UPGRADE-2026.12.md#external-alerts) before changing
 either option. Check that the external source covers the required alarm types.
+
+### Experimental serial session maintenance
+
+The default of `0` preserves existing behavior. To test whether occasional
+read requests extend the panel's session with external alerts, use:
+
+```yaml
+poll_outputs: false
+trigger_from_outputs: false
+session_keepalive_interval: 480
+```
+
+After eight minutes the next authenticated SYSTEM poll may issue one
+READ OUTPUTS. The timer restarts after login, reconnection, a confirmed
+arm/disarm response or an attempted probe. Pending commands take priority.
+An exchange already in progress can delay a new command. Its five-second
+dispatch deadline still applies. TCP connections and regular output polling
+never issue additional probes.
+
+The output bits are discarded. They cannot change `triggered`, advance the
+timestamp or extend the 15-second availability window. An interleaved valid
+SYSTEM is processed normally. An IDLE can still initiate normal login.
+A missing reply is not retried. Serial I/O errors still cause a disconnect.
+
+An OUTPUTS reply alone does not establish that the panel extends its session.
+Compare login frequency, gaps between SYSTEM samples and availability over
+equal periods with the same panel interval. At DEBUG level look for
+`Serial session probe`. Set the interval back to `0` to stop the experiment.
 
 ### Diagnostic timestamp
 

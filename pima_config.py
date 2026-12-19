@@ -10,11 +10,15 @@ class Settings:
     login: str = ''
     zones: int = 32
     poll_outputs: bool = True
+    session_keepalive_interval: int = 0
     trigger_from_outputs: bool = True
     cleanup_legacy_panel: bool = False
     show_arm_home: bool = True
     show_arm_night: bool = True
     show_arm_away: bool = True
+    show_arm_vacation: bool = False
+    show_arm_custom_bypass: bool = False
+    show_trigger: bool = False
     serialport: str = ''
     pima_host: str = ''
     pima_port: int = 10001
@@ -59,6 +63,9 @@ class Settings:
             raise ValueError('login must contain 4 to 6 ASCII digits.')
         if settings.zones not in (32, 96, 144):
             raise ValueError('Unsupported zones value.')
+        interval = settings.session_keepalive_interval
+        if interval and not 60 <= interval <= 3600:
+            raise ValueError('session_keepalive_interval must be 0 or 60 to 3600 seconds.')
         if not 0 <= settings.mqtt_discovery_max_zone <= settings.zones:
             raise ValueError('Invalid discovery zone limit.')
         if settings.log_level not in ('CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG'):

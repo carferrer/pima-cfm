@@ -420,9 +420,9 @@ def panel_config(r):
     return r.values(CANONICAL)[-1]
 
 
-@pytest.mark.parametrize('mask', range(8))
+@pytest.mark.parametrize('mask', range(64))
 def test_visible_modes_do_not_change_permissions_or_panel_identity(rig, mask):
-    features = ['arm_home', 'arm_night', 'arm_away']
+    features = ['arm_home', 'arm_night', 'arm_away', 'arm_vacation', 'arm_custom_bypass', 'trigger']
     for i, feature in enumerate(features):
         setattr(server._settings, 'show_' + feature, bool(mask & (1 << i)))
     panel = panel_config(rig)
@@ -430,6 +430,8 @@ def test_visible_modes_do_not_change_permissions_or_panel_identity(rig, mask):
     assert panel['unique_id'] == 'pima_alarm'
     assert panel['device']['sw_version'] == server.VERSION
     assert json.loads(panel['payload_disarm'])['mode'] == 'disarm'
+    for action in features[3:]:
+        assert ('payload_' + action in panel) == (action in panel['supported_features'])
     assert not server._settings.allow_remote_disarm
     assert render_panel(panel, {'partitions': {'1': 'home2'}, 'outputs': []}) == 'armed_night'
 
@@ -481,6 +483,219 @@ def test_system_only_uses_real_arm_reply_without_output_request(rig, mode, expec
     assert status['outputs'] is None
     assert status['partitions'][1] == expected
     assert len(r.values('lab/last_success')) == 2
+
+
+def start_probe(r):
+    server._settings.poll_outputs = False
+    server._settings.trigger_from_outputs = False
+    server._settings.session_keepalive_interval = 480
+    server._settings.login = '0123'
+    r.feed(r.system())
+    r.bridge._poll()
+    r.advance(479)
+    r.feed(r.system())
+    r.bridge._poll()
+    assert r.values('send') == [b'\x05\x00'] * 2
+    r.advance(1)
+
+
+@pytest.mark.parametrize('rig', [96], indirect=True)
+@pytest.mark.parametrize('trigger', [False, True])
+def test_serial_probe_does_not_invent_status_or_trigger(rig, trigger):
+    r = rig
+    start_probe(r)
+    server._settings.trigger_from_outputs = trigger
+    panel = panel_config(r)
+    r.events.clear()
+    r.feed(r.system(opened=1), r.outputs(3))
+    r.bridge._poll()
+    assert r.values('send') == [b'\x05\x00', b'\x0e\x03']
+    assert len(r.bridge._alarm._channel.write.call_args.args[0]) == 9
+    assert len(r.values('lab/last_success')) == 1
+    status, = r.values('lab/status')
+    assert status['outputs'] is None and r.bridge.get_status()['outputs'] is None
+    assert render_panel(panel, status) == 'armed_away'
+    assert render_panel(panel, 'triggered') == 'triggered'
+    r.advance(server.STATUS_TTL - 1)  # One second already elapsed in send.
+    r.bridge.check_availability()
+    assert not r.bridge.is_available()
+    assert r.values('lab/LWT') == ['offline']
+
+
+@pytest.mark.parametrize('rig', [96], indirect=True)
+def test_two_second_stream_with_two_probes(rig):
+    r = rig
+    server._settings.poll_outputs = False
+    server._settings.session_keepalive_interval = 480
+    for second in range(0, 964, 2):
+        assert pima.time.monotonic() <= second
+        r.advance(second - pima.time.monotonic())
+        r.feed(r.system(), *([r.outputs(3)] if second in (480, 960) else []))
+        r.bridge._poll()
+    assert [t for topic, value, t in r.events if topic == 'send' and value == b'\x0e\x03'] == [480, 960]
+    assert len(r.values('lab/last_success')) == 482
+    assert r.values('lab/LWT') == ['online']
+    assert len(r.values('lab/status')) == 1
+
+
+@pytest.mark.parametrize('case', ['default', 'tcp', 'regular'])
+def test_no_extra_probe_on_other_paths(rig, case):
+    r = rig
+    server._settings.poll_outputs = case == 'regular'
+    if case != 'default':
+        server._settings.session_keepalive_interval = 480
+    if case == 'tcp':
+        server._settings.pima_host = 'simulated.invalid'
+    for _ in range(2):
+        r.feed(r.system(), r.outputs())
+        r.bridge._poll()
+        r.advance(500)
+    assert r.values('send').count(b'\x0e\x03') == (2 if case == 'regular' else 0)
+
+
+def test_probe_interleaved_system_is_observed_without_retry(rig):
+    r = rig
+    start_probe(r)
+    r.events.clear()
+    r.feed(r.system(opened=1), r.system(alarming=1), r.outputs(3), r.system())
+    r.bridge._poll()
+    assert r.bridge.get_status()['alarmed zones'] == {1}
+    r.bridge._poll()
+    assert r.values('send').count(b'\x0e\x03') == 1
+    assert len(r.values('lab/last_success')) == 3
+    assert [z['open zones'] for z in r.values('lab/zones')] == [[1], [], []]
+    assert r.bridge.get_status()['outputs'] is None
+
+
+@pytest.mark.parametrize('failure', ['missing', 'crc', 'unexpected'])
+def test_probe_failure_does_not_retry_or_extend_freshness(rig, failure):
+    r = rig
+    start_probe(r)
+    r.events.clear()
+    bad = r.outputs()[:-1] + bytes([r.outputs()[-1] ^ 1])
+    reply = {'missing': b'', 'crc': bad, 'unexpected': r.frame(5, 2, bytes(4))}[failure]
+    r.feed(r.system(), reply)
+    r.bridge._poll()
+    assert r.bridge.is_available() and r.bridge._last_success == 480
+    r.feed(r.system(opened=1))
+    r.bridge._poll()
+    assert r.values('send') == [b'\x05\x00', b'\x0e\x03', b'\x05\x00']
+    assert r.bridge.get_status()['open zones'] == {1}
+    assert len(r.values('lab/last_success')) == 2
+
+
+@pytest.mark.parametrize('during_probe', [False, True])
+def test_idle_renews_and_restarts_probe_timer(rig, during_probe):
+    r = rig
+    start_probe(r)
+    r.events.clear()
+    idle = r.frame(5, 0, bytes(2))
+    r.feed(*([r.system()] if during_probe else []), idle, r.system(opened=1))
+    r.bridge._poll()
+    assert r.bridge.get_status()['open zones'] == {1}
+    r.advance(479)
+    r.feed(r.system())
+    r.bridge._poll()
+    assert r.values('send').count(b'\x0f\x04') == 1
+    assert r.values('send').count(b'\x0e\x03') == int(during_probe)
+
+
+def test_probe_cannot_accept_expired_session(rig):
+    start_probe(rig)
+    rig.feed(rig.system(), rig.system(authenticated=False))
+    with pytest.raises(pima.Error, match='Unauthenticated'):
+        rig.bridge._poll()
+
+
+@pytest.mark.parametrize('dequeued', [False, True])
+def test_pending_command_preempts_due_probe(rig, monkeypatch, dequeued):
+    start_probe(rig)
+    commands = queue.Queue()
+    monkeypatch.setattr(server, '_commands', commands)
+    commands.put((480, pima.Arm.HOME1, {1}))
+    pending = commands.get_nowait() if dequeued else None
+    rig.feed(rig.system(), rig.system(), rig.system(mode=2))
+    rig.bridge._poll()
+    _, mode, parts = pending or commands.get_nowait()
+    rig.bridge.arm(mode, parts)
+    commands.task_done()
+    rig.feed(rig.system(mode=2))
+    rig.bridge._poll()
+    assert b'\x0e\x03' not in rig.values('send')
+    assert rig.values('send').count(b'\x19\x01') == 1
+
+
+@pytest.mark.parametrize('delay', [1.85, 2.25, 2.7])
+def test_delayed_system_after_probe_preserves_next_read(rig, delay):
+    start_probe(rig)
+    rig.events.clear()
+    stream = BytesIO(rig.system())
+    delayed = BytesIO(rig.system(opened=1))
+    due = pima.time.monotonic() + delay
+
+    def read(size):
+        chunk = stream.read(size)
+        if chunk:
+            return chunk
+        wait = max(0, due - pima.time.monotonic())
+        rig.advance(min(wait, 1))
+        return b'' if wait > 1 else delayed.read(size)
+
+    rig.bridge._alarm._channel.read.side_effect = read
+    rig.bridge._poll()
+    if delay > 2:
+        assert pima.time.monotonic() == 482
+        rig.advance(1)
+        rig.bridge._poll()
+    assert rig.bridge.get_status()['open zones'] == {1}
+    assert len(rig.values('lab/last_success')) == 2
+    assert rig.values('send').count(b'\x0e\x03') == 1
+
+
+def test_probe_resynchronizes_after_corrupt_length(rig):
+    start_probe(rig)
+    rig.feed(rig.system(), b'\xff\x01\x02', rig.system(opened=1))
+    rig.bridge._poll()
+    assert rig.bridge.get_status()['open zones'] == {1}
+    assert rig.values('send').count(b'\x0e\x03') == 1
+
+
+def test_probe_does_not_hide_unplugged_adapter(rig, monkeypatch):
+    start_probe(rig)
+    wire = BytesIO(rig.system())
+
+    def read(size):
+        data = wire.read(size)
+        if not data:
+            raise OSError('simulated unplug')
+        return data
+
+    rig.bridge._alarm._channel.read.side_effect = read
+    def backoff(delay):
+        assert delay == 2 and rig.bridge._alarm is None
+        assert rig.values('lab/LWT')[-1] == 'offline'
+        rig.bridge.stop()
+
+    monkeypatch.setattr(rig.bridge._halt, 'wait', backoff)
+    rig.bridge.run()
+    assert rig.values('lab/LWT')[-1] == 'offline'
+    assert not rig.bridge.is_available()
+
+
+def test_direct_command_waiting_for_port_skips_probe(rig, monkeypatch):
+    start_probe(rig)
+    rig.feed(rig.system(), rig.system(), rig.system(mode=2))
+    lock = Mock()
+
+    def acquire(timeout):
+        rig.bridge._poll()
+        return True
+
+    lock.acquire.side_effect = acquire
+    monkeypatch.setattr(rig.bridge, '_alarm_lock', lock)
+    rig.bridge.arm(pima.Arm.HOME1, {1})
+    assert b'\x0e\x03' not in rig.values('send')
+    assert rig.values('send').count(b'\x19\x01') == 1
 
 
 def test_system_only_rejects_untrusted_panel(rig, monkeypatch):
