@@ -246,7 +246,8 @@ class Alarm(object):
       return b''
     raise Error('Serial status wait timed out or exceeded byte limit.')
 
-  def get_status(self, max_retries=3, *, after_login=False, poll_login=None) -> Status:
+  def get_status(self, max_retries=3, *, after_login=False, poll_login=None,
+                 claim_probe: typing.Optional[typing.Callable[[], bool]] = None) -> Status:
     """Returns the current alarm status.
 
     Args:
@@ -254,6 +255,8 @@ class Alarm(object):
         after_login: Allow the serial panel time to answer the login request.
         poll_login: Serial poll only. Renew an established session on a valid
             IDLE. An empty string keeps the original startup handshake.
+        claim_probe: For a valid, authenticated serial SYSTEM only. If claimed,
+            READ replaces IDLE and the poller must collect the reply separately.
 
     Returns:
         Status dictionary containing the alarm state
@@ -266,6 +269,23 @@ class Alarm(object):
           # This frame is already the opportunity to send LOGIN. Do not ACK
           # it first, wait for two more IDLEs or repeat LOGIN on a lost reply.
           return self.login(poll_login, idle_received=True)
+        if (poll_login and claim_probe is not None
+            and response[2:4] == self._Message.STATUS.value + self._Channel.SYSTEM.value):
+          try:
+            sample = self._decode_system(response)
+          except Error:
+            # Retain the normal ACK and error handling for malformed SYSTEM.
+            pass
+          else:
+            if sample['logged in'] and claim_probe():
+              # One response per frame. Keep the write outside the retry loop's
+              # exception handler so a failed write cannot replay the request.
+              logging.debug('Serial session probe: requesting OUTPUTS once instead of IDLE.')
+              self._send_message(self._Message.READ, self._Channel.OUTPUTS,
+                                 address=b'\x00\x00', wait=False)
+            else:
+              self._send_message(self._Message.STATUS, self._Channel.IDLE)
+            return sample
       try:
         if not serial_poll:
           response = self._read_message(session=after_login)
@@ -430,12 +450,9 @@ class Alarm(object):
       raise Error('Invalid output address.')
     return Outputs(self._parse_bytes(response[7:], one_based=False))
 
-  def probe_serial_session(self, login: str) -> typing.Optional[Status]:
-    """Try one read-only request. Only an authenticated SYSTEM can refresh state."""
-    if self._socket is not None:
-      raise Error('Session probe requires a serial connection.')
-    logging.debug('Serial session probe: requesting OUTPUTS once.')
-    self._send_message(self._Message.READ, self._Channel.OUTPUTS, address=b'\x00\x00')
+  def read_probe_reply(self, login: str) -> typing.Optional[Status]:
+    """Finish the probe after publishing the original SYSTEM at its real time."""
+    time.sleep(1)
     # Keep the serial resynchronizer. A bad length must not consume the next
     # SYSTEM. A missing reply is optional, a disconnected adapter is not.
     response = self._read_serial_status(probe=True)
@@ -447,12 +464,14 @@ class Alarm(object):
       return self.login(login, idle_received=True)
     if response[3:4] == self._Channel.SYSTEM.value:
       self._send_message(self._Message.STATUS, self._Channel.IDLE)
+      logging.debug('Serial session probe: interleaved SYSTEM, no repeat.')
       return self._decode_system(response)
     try:
       self._decode_outputs(response)
     except Error:
       logging.warning('Serial session probe: unexpected reply.')
     else:
+      self._send_message(self._Message.STATUS, self._Channel.IDLE)
       logging.debug('Serial session probe: OUTPUTS received, values discarded.')
     return None
 
@@ -559,7 +578,7 @@ class Alarm(object):
                     message: _Message,
                     channel: _Channel,
                     address: bytes = b'',
-                    data: bytes = b'') -> None:
+                    data: bytes = b'', *, wait: bool = True) -> None:
     output = b''.join(
         (self._module_id, message.value, channel.value, bytes([len(address)]), address, data))
     output = bytes([len(output)]) + output
@@ -572,7 +591,7 @@ class Alarm(object):
         raise Error('Incomplete channel write.')
     except (OSError, serial.SerialException):
       raise Error('Channel write failed.') from None
-    if message != self._Message.STATUS:
+    if wait and message != self._Message.STATUS:
       time.sleep(1)
 
   @staticmethod
