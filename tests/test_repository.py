@@ -63,6 +63,22 @@ def test_output_options_are_independent_and_preserve_legacy_defaults():
     assert not Settings.from_dict({**options, 'poll_outputs': False}).poll_outputs
 
 
+def test_versions_and_optional_panel_switches():
+    import pima_server
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    assert pima_server.VERSION == config['version']
+    assert f"version='{pima_server.VERSION}'" in (ROOT / 'setup.py').read_text(encoding='utf-8')
+    assert f"ARG BUILD_VERSION={pima_server.VERSION}" in (ROOT / 'Dockerfile').read_text()
+    options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
+    for name in ('show_arm_home', 'show_arm_night', 'show_arm_away'):
+        assert config['schema'][name] == 'bool?'
+        assert config['options'][name] is True
+        assert getattr(Settings.from_dict(options), name) is True
+        assert getattr(Settings.from_dict({**options, name: False}), name) is False
+        with pytest.raises(ValueError):
+            Settings.from_dict({**options, name: 'false'})
+
+
 def test_plain_mqtt_upgrade_example():
     guide = (ROOT / 'docs/UPGRADE-2026.12.md').read_text(encoding='utf-8')
     example = guide.split('## Example for 2026.09.02', 1)[1].split('```yaml', 1)[1].split('```', 1)[0]

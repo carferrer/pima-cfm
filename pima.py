@@ -175,32 +175,94 @@ class Alarm(object):
   def __exit__(self, unused_type, unused_value, unused_traceback) -> None:
     self._close()
 
-  def login(self, code: str) -> Status:
+  def login(self, code: str, *, idle_received=False) -> Status:
     if not isinstance(code, str) or not re.fullmatch(r'[0-9]{4,6}', code):
       raise Error('Invalid installer code format.')
     data = bytes([int(digit) for digit in code]).ljust(6, b'\xff')
-    self._read_message(session=True)
+    if not idle_received:
+      self._read_message(session=True)
     self._send_message(self._Message.WRITE, self._Channel.LOGIN, data=data)
     return self.get_status(after_login=True)
 
-  def get_status(self, max_retries=3, *, after_login=False) -> Status:
+  def _read_serial_status(self) -> bytes:
+    """Find a complete frame without losing the next header after a bad length."""
+    start = time.monotonic()
+    deadline = start + self._SESSION_WAIT_SECONDS
+    # A damaged frame can arrive near the end of the normal wait. Allow one
+    # more panel interval, bounded independently of the 15 s freshness check.
+    limit = start + 12
+    window = bytearray()
+    stamps = []
+    system_length = 4 * self._ZONES_TO_ZONE_BYTES[self._zones] + 50
+    header = bytes([system_length]) + self._module_id + b'\x05\x01\x02\x00\x00'
+    for _ in range(1024):
+      if time.monotonic() >= deadline:
+        break
+      try:
+        chunk = self._channel.read(1)
+      except (OSError, serial.SerialException):
+        raise Error('Channel read failed.') from None
+      now = time.monotonic()
+      if now > deadline:
+        break
+      if not chunk:
+        continue
+      window.extend(chunk)
+      stamps.append(now)
+      deadline = min(limit, now + self._SESSION_WAIT_SECONDS)
+      # A length byte describes at most 255 body bytes plus length and CRC.
+      # Keep overlapping candidates so a bogus length cannot eat a good frame.
+      while len(window) > 258 or now - stamps[0] > self._io_timeout:
+        del window[0]
+        del stamps[0]
+      # A valid SYSTEM payload can itself contain a short CRC-valid IDLE
+      # sequence. Give the panel's full-size SYSTEM header priority.
+      candidate = window.find(header)
+      if candidate >= 0 and len(window) - candidate < system_length + 3:
+        continue
+      for offset in range(len(window) - 6, -1, -1):
+        if window[offset] != len(window) - offset - 3 or window[offset + 1] != self._module_id[0]:
+          continue
+        data = bytes(window[offset:-2])
+        if self._crc(data) != int.from_bytes(window[-2:], 'big'):
+          continue
+        if offset:
+          logging.debug('Serial stream resynchronized after %d bytes.', offset)
+        logging.debug('Received frame (%d bytes).', len(data) + 2)
+        return data
+    raise Error('Serial status wait timed out or exceeded byte limit.')
+
+  def get_status(self, max_retries=3, *, after_login=False, poll_login=None) -> Status:
     """Returns the current alarm status.
 
     Args:
         max_retries: Maximum number of retry attempts for the entire status retrieval
         after_login: Allow the serial panel time to answer the login request.
+        poll_login: Serial poll only. Renew an established session on a valid
+            IDLE. An empty string keeps the original startup handshake.
 
     Returns:
         Status dictionary containing the alarm state
     """
+    serial_poll = self._socket is None and (poll_login is not None or after_login)
     for attempt in range(max_retries):
+      if serial_poll:
+        response = self._read_serial_status()
+        if (poll_login and len(response) == 9
+            and response[2:3] == self._Message.STATUS.value
+            and response[3:4] == self._Channel.IDLE.value):
+          # This frame is already the opportunity to send LOGIN. Do not ACK
+          # it first, wait for two more IDLEs or repeat LOGIN on a lost reply.
+          return self.login(poll_login, idle_received=True)
       try:
-        response = self._read_message(session=after_login)
+        if not serial_poll:
+          response = self._read_message(session=after_login)
         self._send_message(self._Message.STATUS, self._Channel.IDLE)
         data = Status({'logged in': False})
 
         if response and response[3:4] != self._Channel.SYSTEM.value:
-          response = self._read_message(session=response[3:4] == self._Channel.IDLE.value)
+          response = (self._read_serial_status() if serial_poll else
+                      self._read_message(session=response[3:4] == self._Channel.IDLE.value))
           self._send_message(self._Message.STATUS, self._Channel.IDLE)
 
         if not response:

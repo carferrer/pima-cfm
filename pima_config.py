@@ -12,6 +12,9 @@ class Settings:
     poll_outputs: bool = True
     trigger_from_outputs: bool = True
     cleanup_legacy_panel: bool = False
+    show_arm_home: bool = True
+    show_arm_night: bool = True
+    show_arm_away: bool = True
     serialport: str = ''
     pima_host: str = ''
     pima_port: int = 10001
