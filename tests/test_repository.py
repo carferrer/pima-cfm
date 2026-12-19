@@ -1,0 +1,113 @@
+from pathlib import Path
+import re
+
+import pytest
+import yaml
+from pima_config import Settings, load_settings
+from scripts.render_changelog import render
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_release_text_is_only_data():
+    text = '$(touch SHOULD_NOT_EXIST) `id` "quotes"\nsecond line'
+    result = render({'release': {'tag_name': 'test', 'body': text}}, 'old history')
+    assert text in result
+    assert result.endswith('old history')
+    assert not Path('SHOULD_NOT_EXIST').exists()
+
+
+def test_workflows_pin_actions_and_do_not_interpolate_release_fields():
+    for path in (ROOT / '.github/workflows').glob('*.yaml'):
+        text = path.read_text(encoding='utf-8')
+        yaml.load(text, Loader=yaml.BaseLoader)
+        for action in re.findall(r'uses:\s+([^\s]+)', text):
+            if not action.startswith('./'):
+                assert re.search(r'@[a-f0-9]{40}$', action), action
+        assert '${{ github.event.release.body }}' not in text
+    changelog = (ROOT / '.github/workflows/update-changelog.yaml').read_text()
+    assert 'contents: write' not in changelog
+    assert 'git push' not in changelog
+
+
+def test_addon_has_safe_defaults_and_no_config_write_mount():
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text())
+    assert config['ports']['7777/tcp'] is None
+    assert config['options']['http_enabled'] is False
+    assert config['options']['allow_remote_disarm'] is False
+    assert config['options']['mqtt_tls'] is True
+    assert 'config:rw' not in config.get('map', [])
+    for name in ('login', 'mqtt_pass', 'command_code', 'key'):
+        assert config['schema'][name].startswith('password')
+
+
+def test_output_options_are_independent_and_preserve_legacy_defaults():
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
+    legacy = Settings.from_dict(options)
+    assert legacy.cleanup_legacy_panel is False
+    assert config['options']['cleanup_legacy_panel'] is False
+    assert config['schema']['cleanup_legacy_panel'] == 'bool?'
+    with pytest.raises(ValueError):
+        Settings.from_dict({**options, 'cleanup_legacy_panel': 'true'})
+    for name in ('poll_outputs', 'trigger_from_outputs'):
+        assert getattr(legacy, name) is True
+        assert config['options'][name] is True
+        assert config['schema'][name] == 'bool?'
+        with pytest.raises(ValueError):
+            Settings.from_dict({**options, name: 'false'})
+    guide = (ROOT / 'docs/UPGRADE-2026.12.md').read_text(encoding='utf-8')
+    example = guide.split('## External alerts', 1)[1].split('```yaml', 1)[1].split('```', 1)[0]
+    external = Settings.from_dict({**options, **yaml.safe_load(example)})
+    assert external.poll_outputs and not external.trigger_from_outputs
+    assert not Settings.from_dict({**options, 'poll_outputs': False}).poll_outputs
+
+
+def test_plain_mqtt_upgrade_example():
+    guide = (ROOT / 'docs/UPGRADE-2026.12.md').read_text(encoding='utf-8')
+    example = guide.split('## Example for 2026.09.02', 1)[1].split('```yaml', 1)[1].split('```', 1)[0]
+    options = yaml.safe_load(example)
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    assert options.keys() <= config['schema'].keys()
+    assert options['login'] == '<installer-code>'
+    options.update(login='0123', serialport='/dev/simulated', mqtt_user='test', mqtt_pass='fake')
+    settings = Settings.from_dict({**config['options'], **options})
+    assert settings.login == '0123'
+    assert settings.mqtt_port == 1883
+    assert settings.allow_insecure_mqtt and not settings.mqtt_tls
+    assert not settings.http_enabled and not settings.allow_remote_disarm
+
+
+def test_docker_does_not_copy_entire_workspace():
+    docker = (ROOT / 'Dockerfile').read_text()
+    assert 'COPY . ' not in docker
+    assert 'jq' not in docker
+    assert 'setup.py install' not in docker
+    assert 'git' not in docker
+    assert '--require-hashes' in docker
+    assert all('@sha256:' in line for line in docker.splitlines() if line.startswith('FROM'))
+
+
+def test_launcher_has_no_secret_argument_expansion():
+    shell = (ROOT / 'run.sh').read_text()
+    assert 'exec python' in shell
+    assert '--options-file' in shell
+    assert '$ARGS' not in shell
+    assert '--login' not in shell
+
+
+def test_runtime_dependencies_are_pinned_with_hashes():
+    requirements = (ROOT / 'requirements.txt').read_text()
+    for block in requirements.split('\n'):
+        if block and not block.startswith(' '):
+            assert '==' in block
+    assert requirements.count('--hash=sha256:') >= 3
+
+
+def test_invalid_config_error_contains_no_data(tmp_path):
+    path = tmp_path / 'private.json'
+    path.write_text('{"secret":"synthetic-value"', encoding='utf-8')
+    with pytest.raises(ValueError) as exc:
+        load_settings(path)
+    assert 'synthetic-value' not in str(exc.value)
+    assert str(path) not in str(exc.value)

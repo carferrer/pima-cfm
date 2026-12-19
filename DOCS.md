@@ -1,41 +1,125 @@
-# Home Assistant Add-on: PIMA Alarms
+# PIMA Alarms for Home Assistant
 
-## Prerequisites
+Connect a PIMA Hunter Pro (32, 96 or 144 zones) through the PIMA serial
+home-automation interface or the legacy Ethernet interface.
 
-1. PIMA Hunter Pro alarm&trade;, with 32, 96 or 144 zones.
-1. PIMA Home Automation kit&trade; (`SA-232`, `LCL-11A` and Serial-to-USB cable), or `net4pro` ethernet connection.
-   Diagram by PIMA&trade; &copy;:
-   ![Diagram by PIMA&trade; &copy;](home_automation_kit.png)
-   - According to various users, the alarm can be alternatively connected using a `PL2303TA` USB-to-TTL cable, like [this one](https://www.aliexpress.com/item/32345829369.html).
-   - Yet another option is to connect directly to Raspberry pi, as specified here:
-   ![Diagram by @maorcc](rpi_connection.png)
-1. Raspberry Pi or similar, connected to the alarm through the Home Automation kit.
-   - Tested on [Raspbian](https://www.raspberrypi.org/downloads/raspbian/). Other operating systems
-     may use different path structure for the serial ports.
-1. Alarm technician login code. Unfortunately, it is not possible to connect to the alarm using a user login code.
-1. An [MQTT broker](https://www.home-assistant.io/docs/mqtt/broker/) installed,
-   whether it is Mosquitto or the default Home Assistant MQTT broker. Please
-   make sure to install and set up that add-on before continuing.
+**Version 2026.12.06 requires manual migration.** Read
+[the upgrade guide](docs/UPGRADE-2026.12.md) before installing.
+No deployment is performed by tests or by opening a pull request.
 
-# Configuration
+The installer login code is required by the PIMA protocol. Store it only in
+the private add-on options, never in the repository or a command line.
+It is separate from the optional remote command code and HTTP authorization token.
 
-1. Enable the alarm control by following the instructions
-   [here](https://github.com/carferrer/Alarm-PIMA#enabling-the-alarm-serial-port-or-network-connection).
-1. Set the configuration as follows:
-   ```yaml
-   log_level: One of DEBUG, INFO, WARNING, ERROR, CRITICAL. Default is INFO.
-   login: The technician login code to the alarm.
-   zones: Number of zones supported by the alarm, one of 32, 96 or 144. Default is 32.
-   serialport: Serial port, e.g. `/dev/serial0`. Needed if connected directly through GPIO serial.
-   pima_host: Pima alarm hostname or IP address. Must be set if connected by ethernet.
-   pima_port: Pima alarm port. Must be set if connected by ethernet.
-   mqtt_host: The MQTT broker hostname or IP address.
-   mqtt_port: The MQTT broker port. Default is 1883.
-   mqtt_client_id: The MQTT client ID. If not set, a random client ID will be generated.
-   mqtt_user: User name for MQTT server. Remove if no authentication is used.
-   mqtt_pass: Password for MQTT server. Remove if no authentication is used.
-   mqtt_topic: The MQTT root topic. Default is &quot;pima_alarm&quot;. The server will listen on topic &lt;{mqtt_topic}/command&gt; and publish to &lt;{mqtt_topic}/status&gt;.
-   mqtt_discovery_max_zone: The highest number to enable for MQTT discovery (to avoid adding sensors for inoperative zones).
-   key: An arbitrary string key to authenticate the server calls. Consider generating a random key using `uuid -v4`.
-   port: Port number for the web server.
-   ```
+## Configuration
+
+For serial installations upgrading from 2026.09.02 on an isolated network,
+see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-20260902-with-local-mqtt-and-no-tls).
+
+| Option | Default / purpose |
+| --- | --- |
+| login | Required installer code, 4-6 ASCII digits; kept as a string |
+| zones | 32; supported values are 32, 96 and 144 |
+| poll_outputs | true. Read physical outputs after each SYSTEM poll and arm/disarm response. |
+| trigger_from_outputs | true. Use outputs 0 and 1 for the MQTT panel's triggered state when polled. |
+| cleanup_legacy_panel | false. Temporary, verified [duplicate discovery cleanup](docs/UPGRADE-2026.12.md#panel-discovery-migration) with discovery consumers disconnected. |
+| serialport | Explicit serial device, or autodetect only when exactly one exists |
+| pima_host / pima_port | Alternative Ethernet connection; port defaults to 10001 |
+| mqtt_host / mqtt_port | core-mosquitto / 8883 |
+| mqtt_user / mqtt_pass | Required dedicated broker credentials |
+| mqtt_tls | true; validates certificate and hostname |
+| mqtt_ca | Optional private CA certificate file |
+| mqtt_cert / mqtt_key | Optional client certificate and key, provided together |
+| allow_insecure_mqtt | false; explicit exception for isolated plaintext MQTT |
+| mqtt_topic | pima_alarm |
+| mqtt_client_id | Empty; let the MQTT client generate an identifier |
+| mqtt_discovery_prefix | homeassistant |
+| mqtt_discovery_max_zone | 8; cannot exceed the configured number of zones |
+| allow_remote_disarm | false. Explicitly enable to permit remote disarming. |
+| command_code | Separate 6-12 digit string. Optional for MQTT, mandatory for HTTP disarm. If set, required on every arm and disarm command. |
+| http_enabled | false |
+| http_host / port | 127.0.0.1 / 7777; loopback is inside the container |
+| key | Required only when HTTP is enabled; random URL-safe token of at least 32 characters |
+| ssl_cert / ssl_key | HTTPS certificate/key; TLS required beyond loopback |
+| log_level | WARNING; protocol frames and secrets are never dumped |
+
+Read [SECURITY.md](SECURITY.md) for broker ACLs, network isolation, credential
+rotation and remaining deployment responsibilities. Broker setup and firewall
+changes must be performed separately, with the installation owner's approval.
+
+## HTTP API
+
+Use a private client-side credential store to supply the Authorization header.
+Do not place tokens in URLs or paste credential-bearing commands into shell history.
+
+- GET /pima/status with Authorization: Bearer <token> returns a fresh status,
+  or 503 if the alarm is unavailable.
+- POST /pima with the same header and application/json accepts a validated
+  command object. Fields: command = arm, mode = full_arm/home1/home2/disarm,
+  optional partitions = integer array (default [1]), and code when configured.
+  HTTP disarm requires the Bearer token, `allow_remote_disarm: true` and the
+  correct configured code. Without a configured code, HTTP disarm returns
+  403 even when MQTT disarm is allowed.
+- A 202 response acknowledges the queue only. Verify the resulting physical state.
+  A command can expire or fail and will not be automatically retried.
+- Invalid input returns 4xx; invalid authentication does not stop the server.
+
+## MQTT
+
+Omit `command_code` to use the original MQTT commands without a keypad prompt.
+With `allow_remote_disarm: true` and no code, **any client allowed to publish
+to the command topic can disarm the panel**. Restrict publish permissions first.
+If a code is set, the panel asks for it on arm and disarm, and automations
+must supply it too.
+
+Commands use <mqtt_topic>/command with retain=false. Status and availability are
+retained on <mqtt_topic>/status and <mqtt_topic>/LWT. Home Assistant discovery
+publishes the required command template, including REMOTE_CODE when applicable.
+The actual command code is never included in discovery. Never grant other IoT
+clients write access to command, status, availability or discovery topics.
+
+The panel uses `<mqtt_discovery_prefix>/alarm_control_panel/pima_alarm/config`.
+Before upgrading check for a retained duplicate and follow the
+[panel migration guide](docs/UPGRADE-2026.12.md#panel-discovery-migration).
+Normal reconnects never clear either panel topic.
+
+### Readings and availability
+
+The following retained topics are relative to `mqtt_topic`. Grant the bridge
+write access and Home Assistant read access before upgrading.
+
+| Topic | What it reports |
+|---|---|
+| `/zones` | Open and alarmed zones from each changed, authenticated SYSTEM sample, including samples received while waiting for outputs. |
+| `/status` | Panel snapshot with verified outputs when polled. Otherwise `outputs` is JSON `null`. |
+| `/last_success` | UTC timestamp of the most recent valid SYSTEM reading, even without state changes. |
+| `/LWT` | Availability of the complete alarm state. A failed required read or a sample aged 15 seconds makes it unavailable. |
+
+### Choosing the source of triggered
+
+| poll_outputs | trigger_from_outputs | MQTT panel behavior |
+|---|---|---|
+| true | true | Default. Output 0 or 1 sets `triggered`. |
+| true | false | Monitor real outputs but leave the alert decision to an external automation. |
+| false | either | SYSTEM only. External alerts only, with no independent siren detection. |
+
+Alarmed zones remain independent sensors in every mode. They never substitute for
+verified outputs. With polling enabled a failed output read still invalidates
+the panel even when an external automation controls alerts. With polling disabled,
+a valid authenticated SYSTEM sample suffices for availability. MQTT and HTTP
+return `outputs: null` for unobserved outputs and `outputs: []` for verified inactivity.
+
+See [external alerts](docs/UPGRADE-2026.12.md#external-alerts) before changing
+either option. Check that the external source covers the required alarm types.
+
+### Diagnostic timestamp
+
+The diagnostic sensor **Última lectura correcta** remains visible during a
+panel outage. It measures communication with the panel, not the age of the
+last change or confirmation of siren state. A successful SYSTEM read can
+advance it even if the subsequent output read fails. Reconnection replays
+the original time. Consider excluding this frequent diagnostic from Recorder
+history if storage is limited.
+
+Use the [local verification instructions](docs/UPGRADE-2026.12.md#local-verification)
+before proposing changes. Hardware validation remains a separate maintenance task.

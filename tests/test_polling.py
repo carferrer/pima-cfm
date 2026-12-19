@@ -1,0 +1,591 @@
+"""Exercise actual framing, polling and MQTT discovery with synthetic data only."""
+from datetime import datetime, timedelta, timezone
+from io import BytesIO
+import json
+import queue
+import threading
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock
+
+import jinja2
+import pytest
+
+import pima
+import pima_server as server
+from pima_config import Settings
+
+
+@pytest.fixture
+def rig(monkeypatch, request):
+    count = getattr(request, 'param', 32)
+    port = Mock()
+    monkeypatch.setattr(pima.serial, 'Serial', Mock(return_value=port))
+    monkeypatch.setattr(pima.socket, 'create_connection', Mock(side_effect=AssertionError('offline')))
+    alarm = pima.Alarm(count, serialport='simulated')
+    bridge = server.AlarmServer()
+    bridge._alarm = alarm
+    settings = Settings(zones=count, mqtt_topic='lab', mqtt_discovery_max_zone=1,
+                        mqtt_tls=False, allow_insecure_mqtt=True, mqtt_port=1883)
+    client = Mock()
+    monkeypatch.setattr(server, '_settings', settings)
+    monkeypatch.setattr(server, '_mqtt_client', client)
+    monkeypatch.setattr(server, '_pima_server', bridge)
+    monkeypatch.setattr(server, '_mqtt_topics', {
+        'pub': 'lab/status', 'sub': 'lab/command', 'lwt': 'lab/LWT', 'zones': 'lab/zones',
+        'last_success': 'lab/last_success', 'discovery': 'ha/{}/pima_alarm/config',
+    })
+    events = []
+    clock = SimpleNamespace(seconds=0)
+
+    def advance(delay):
+        clock.seconds += delay
+
+    fake_time = SimpleNamespace(monotonic=lambda: clock.seconds, sleep=advance)
+    monkeypatch.setattr(pima, 'time', fake_time)
+    monkeypatch.setattr(server, 'time', fake_time)
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr(server, 'datetime', SimpleNamespace(
+        now=lambda tz: start + timedelta(seconds=clock.seconds)))
+
+    def publish(topic, payload, retain):
+        assert retain
+        if payload:
+            events.append((topic, json.loads(payload) if isinstance(payload, bytes) else payload,
+                           clock.seconds))
+
+    def write(packet):
+        events.append(('send', packet[2:4], clock.seconds))
+        return len(packet)
+
+    def frame(kind, channel, data, address=0):
+        body = alarm._module_id + bytes([kind, channel, 2, 0, address]) + data
+        msg = bytes([len(body)]) + body
+        return msg + alarm._crc(msg).to_bytes(2, 'big')
+
+    def system(opened=0, alarming=0, authenticated=True, mode=1):
+        stride = alarm._ZONES_TO_ZONE_BYTES[count]
+        data = bytearray(4 * stride + 44)
+        data[0], data[stride], data[4 * stride], data[-1] = opened, alarming, mode, int(authenticated)
+        return frame(5, 1, data)
+
+    def outputs(bits=0, kind=15):
+        return frame(kind, 3, bytes([bits]) + bytes(7))
+
+    def feed(*packets):
+        port.read.side_effect = BytesIO(b''.join(packets)).read
+
+    def values(topic):
+        return [v for t, v, _ in events if t == topic]
+
+    def reconnect():
+        server.mqtt_on_connect(client, None, None, SimpleNamespace(is_failure=False), None)
+
+    client.publish.side_effect = publish
+    port.write.side_effect = write
+    return SimpleNamespace(bridge=bridge, events=events, feed=feed, values=values, system=system,
+                           outputs=outputs, frame=frame, advance=advance, reconnect=reconnect)
+
+
+@pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
+@pytest.mark.parametrize('kind', [5, 15])
+def test_interleaved_open_and_close_before_outputs(rig, kind):
+    r = rig
+    r.feed(r.system(), r.outputs(), r.system(opened=1), r.system(), r.outputs(1, kind))
+    r.bridge._poll()
+    r.events.clear()
+    r.bridge._poll()
+    assert [z['open zones'] for z in r.values('lab/zones')] == [[1], []]
+    assert [t for topic, _, t in r.events if topic == 'lab/zones'] == [1, 2]
+    assert [t for topic, _, t in r.events if topic == 'lab/status'] == [3]
+    assert r.values('send') == [b'\x05\x00', b'\x0e\x03', b'\x0e\x03', b'\x05\x00']
+    assert len(r.values('lab/last_success')) == 2
+    assert r.values('lab/status')[-1]['open zones'] == []
+    assert r.values('lab/status')[-1]['outputs'] == [0]
+    assert r.bridge.get_status()['open zones'] == set()
+
+
+def test_brief_open_only_in_intermediate_frame(rig):
+    r = rig
+    r.feed(r.system(), r.system(opened=1), r.outputs(), r.system(), r.outputs())
+    r.bridge._poll()
+    r.bridge._poll()
+    assert [z['open zones'] for z in r.values('lab/zones')] == [[], [1], []]
+    assert [s['open zones'] for s in r.values('lab/status')] == [[1], []]
+
+
+def test_discovery_and_sirens_remain_independent_of_zones(rig):
+    r = rig
+    server.mqtt_publish_discovery()
+    configs = {v['unique_id']: v for t, v, _ in r.events if t.startswith('ha/')}
+    panel = configs['pima_alarm']
+    sensor = configs['pima_alarm_last_success']
+    assert sensor['device'] == panel['device']
+    assert sensor['device_class'] == 'timestamp'
+    assert sensor['state_topic'] == 'lab/last_success'
+    assert 'availability_topic' not in sensor
+    assert panel['state_topic'] == 'lab/status'
+    for suffix in ('open', 'alarming'):
+        cfg = configs['pima_alarm_zone_1_' + suffix]
+        assert cfg['state_topic'] == 'lab/zones'
+        assert cfg['availability_topic'] == panel['availability_topic'] == 'lab/LWT'
+        assert jinja2.Template(cfg['value_template']).render(
+            value_json={'open zones': [1], 'alarmed zones': [1]}) == 'on'
+    template = jinja2.Template(panel['value_template'])
+    r.feed(r.system(), r.outputs(1), r.system(opened=1), r.system(alarming=1), r.outputs(2),
+           r.system(alarming=1), r.outputs(4))
+    for _ in range(3):
+        r.bridge._poll()
+    assert [template.render(value_json=v) for v in r.values('lab/status')] == [
+        'triggered', 'triggered', 'armed_away']
+    assert r.values('lab/zones')[-1]['alarmed zones'] == [1]
+
+
+CANONICAL = 'ha/alarm_control_panel/pima_alarm/config'
+DUPLICATE = 'ha/alarm_control_panel/pima_alarm/pima_alarm/config'
+
+
+@pytest.fixture
+def discovery_broker(rig):
+    """Simulate retained MQTT storage and replay without running HA or a broker."""
+    client = server._mqtt_client
+    callbacks = {}
+    retained = {}
+    publications = []
+    client.message_callback_add.side_effect = callbacks.__setitem__
+    client.message_callback_remove.side_effect = callbacks.pop
+    client.subscribe.return_value = (server.mqtt.MQTT_ERR_SUCCESS, 1)
+
+    def publish(topic, payload, retain, qos=0):
+        assert retain
+        publications.append((topic, payload))
+        if payload:
+            retained[topic] = payload
+        else:
+            retained.pop(topic, None)
+        return SimpleNamespace(rc=server.mqtt.MQTT_ERR_SUCCESS)
+
+    def replay(topic, *, retain=True, dup=False):
+        if topic in retained and topic in callbacks:
+            msg = SimpleNamespace(topic=topic, payload=retained[topic], retain=retain, dup=dup)
+            callbacks[topic](client, None, msg)
+
+    client.publish.side_effect = publish
+    server.mqtt_publish_discovery()
+    old = json.loads(retained[CANONICAL])
+    old['supported_features'].append('trigger')
+    old['value_template'] = 'previous template'
+    retained[DUPLICATE] = server.to_json(old)
+    publications.clear()
+    return SimpleNamespace(retained=retained, publications=publications, replay=replay,
+                           callbacks=callbacks, client=client)
+
+
+def test_normal_reconnect_only_refreshes_original_panel_topic(rig, discovery_broker):
+    b = discovery_broker
+    before = b.retained[DUPLICATE]
+    rig.reconnect()
+    assert b.retained[DUPLICATE] == before
+    assert [t for t, _ in b.publications if '/alarm_control_panel/' in t] == [CANONICAL]
+    assert not b.callbacks
+    b.client.subscribe.assert_called_once_with('lab/command', qos=0)
+
+
+@pytest.mark.parametrize('first,second', [(CANONICAL, DUPLICATE), (DUPLICATE, CANONICAL)])
+def test_verified_cleanup_preserves_identity_and_existing_topics(rig, discovery_broker, first, second):
+    b = discovery_broker
+    old = json.loads(b.retained[DUPLICATE])
+    other = 'ha/alarm_control_panel/other/config'
+    b.retained[other] = b'unrelated'
+    server._settings.cleanup_legacy_panel = True
+    server._settings.trigger_from_outputs = False
+    rig.reconnect()
+    b.client.subscribe.assert_any_call([(CANONICAL, 1), (DUPLICATE, 1)])
+    b.client.subscribe.assert_any_call('lab/command', qos=0)
+    before = b.retained.copy()
+    b.replay(first)
+    assert b.retained == before
+    b.replay(second)
+    del before[DUPLICATE]
+    assert b.retained == before
+    assert not b.callbacks
+    b.client.publish.assert_any_call(DUPLICATE, payload=b'', qos=0, retain=True)
+    panel = json.loads(b.retained[CANONICAL])
+    for key in ('unique_id', 'device', 'state_topic', 'command_topic', 'availability_topic'):
+        assert panel[key] == old[key]
+    assert panel['unique_id'] == 'pima_alarm'
+    assert render_panel(panel, 'triggered') == 'triggered'
+    assert render_panel(panel, {'partitions': {'1': 'home1'}, 'outputs': [0]}) == 'armed_home'
+    for sensor in ('pima_alarm_zone_1_open', 'pima_alarm_zone_1_alarming'):
+        cfg = json.loads(b.retained[f'ha/binary_sensor/{sensor}/pima_alarm/config'])
+        assert cfg['unique_id'] == sensor and cfg['state_topic'] == 'lab/zones'
+    diag = json.loads(b.retained['ha/sensor/pima_alarm_last_success/pima_alarm/config'])
+    assert diag['unique_id'] == 'pima_alarm_last_success'
+    rig.reconnect()
+    b.replay(CANONICAL)
+    b.replay(DUPLICATE)
+    assert [v for topic, v in b.publications if topic == DUPLICATE] == [b'']
+    assert all(v for topic, v in b.publications if topic == CANONICAL)
+
+
+@pytest.mark.parametrize('problem', [
+    'not_retained', 'dup', 'changed', 'invalid', 'expired', 'reconnect',
+    'unique_id', 'state_topic', 'command_topic', 'availability_topic', 'device',
+    'no_read_access', 'publish_failed', 'absent',
+])
+def test_unverified_discovery_never_clears_duplicate(rig, discovery_broker, problem):
+    b = discovery_broker
+    server._settings.cleanup_legacy_panel = True
+    if problem == 'no_read_access':
+        b.client.subscribe.return_value = (server.mqtt.MQTT_ERR_NO_CONN, None)
+    if problem == 'publish_failed':
+        b.client.publish.side_effect = lambda *a, **k: SimpleNamespace(rc=server.mqtt.MQTT_ERR_NO_CONN)
+    rig.reconnect()
+    if problem in ('no_read_access', 'publish_failed'):
+        assert not b.callbacks
+    if problem == 'changed':
+        b.retained[CANONICAL] = b'{}'
+    if problem == 'absent':
+        del b.retained[CANONICAL]
+    b.replay(CANONICAL)
+    if problem == 'reconnect':
+        rig.reconnect()
+    if problem == 'expired':
+        rig.advance(16)
+    if problem == 'invalid':
+        b.retained[DUPLICATE] = b'{bad json'
+    if problem in ('unique_id', 'state_topic', 'command_topic', 'availability_topic', 'device'):
+        old = json.loads(b.retained[DUPLICATE])
+        old[problem] = 'unrelated'
+        b.retained[DUPLICATE] = server.to_json(old)
+    b.replay(DUPLICATE, retain=problem != 'not_retained', dup=problem == 'dup')
+    assert DUPLICATE in b.retained
+    assert all(topic != DUPLICATE for topic, _ in b.publications)
+    assert not rig.values('send')
+
+
+def panel_config(r):
+    server.mqtt_publish_discovery()
+    return r.values(CANONICAL)[-1]
+
+
+def render_panel(config, payload):
+    template = jinja2.Template(config['value_template'], undefined=jinja2.StrictUndefined)
+    if isinstance(payload, str):
+        return template.render(value=payload)
+    return template.render(value=json.dumps(payload), value_json=payload)
+
+
+@pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
+def test_system_only_poll_and_recovery(rig):
+    r = rig
+    server._settings.poll_outputs = False
+    panel = panel_config(r)
+    r.feed(r.system(opened=1, alarming=1), r.system(opened=1, alarming=1))
+    r.bridge._poll()
+    r.advance(1)
+    r.bridge._poll()
+    assert r.values('send') == [b'\x05\x00'] * 2
+    assert r.values('lab/zones') == [{'open zones': [1], 'alarmed zones': [1]}]
+    assert len(r.values('lab/last_success')) == 2
+    status, = r.values('lab/status')
+    assert status['outputs'] is None
+    assert r.bridge.get_status()['outputs'] is None
+    assert render_panel(panel, status) == 'armed_away'
+    assert render_panel(panel, 'triggered') == 'triggered'
+    assert r.bridge.is_available()
+    r.advance(server.STATUS_TTL)
+    r.bridge.check_availability()
+    assert r.values('lab/LWT') == ['online', 'offline']
+    r.reconnect()
+    assert r.values('lab/status') == [status]
+    r.feed(r.system(mode=0))
+    r.bridge._poll()
+    assert r.values('lab/LWT')[-1] == 'online'
+    assert render_panel(panel, r.values('lab/status')[-1]) == 'disarmed'
+
+
+@pytest.mark.parametrize('mode,expected', [(pima.Arm.HOME1, 'home1'), (pima.Arm.DISARM, 'disarm')])
+def test_system_only_uses_real_arm_reply_without_output_request(rig, mode, expected):
+    r = rig
+    server._settings.poll_outputs = False
+    r.feed(r.system(), r.system(), r.system(mode=mode.value[0]))
+    r.bridge._poll()
+    status = r.bridge.arm(mode, {1})
+    assert b'\x0e\x03' not in r.values('send')
+    assert status['outputs'] is None
+    assert status['partitions'][1] == expected
+    assert len(r.values('lab/last_success')) == 2
+
+
+def test_system_only_rejects_untrusted_panel(rig, monkeypatch):
+    r = rig
+    server._settings.poll_outputs = False
+    monkeypatch.setattr(r.bridge._alarm, 'login', Mock(return_value={'logged in': False}))
+    r.feed(r.system(authenticated=False))
+    with pytest.raises(pima.Error):
+        r.bridge._poll()
+    assert not r.bridge.is_available()
+    for topic in ('lab/status', 'lab/zones', 'lab/last_success'):
+        assert not r.values(topic)
+
+
+@pytest.mark.parametrize('muted', [False, True])
+def test_external_trigger_keeps_siren_and_zone_telemetry_independent(rig, muted):
+    r = rig
+    server._settings.trigger_from_outputs = False
+    config = panel_config(r)
+    assert config['unique_id'] == 'pima_alarm'
+    assert config['state_topic'] == 'lab/status'
+    assert config['availability_topic'] == 'lab/LWT'
+    assert 'trigger' not in config['supported_features']
+    r.feed(r.system(), r.system(alarming=1), r.outputs(3))
+    r.bridge._poll()
+    assert b'\x0e\x03' in r.values('send')
+    sample = r.values('lab/status')[-1]
+    assert sample['outputs'] == [0, 1]
+    assert r.values('lab/zones')[-1]['alarmed zones'] == [1]
+    # The existing automation sends one non-retained event only when unmuted.
+    payloads = [sample] if muted else [sample, 'triggered']
+    assert [render_panel(config, v) for v in payloads] == (
+        ['armed_away'] if muted else ['armed_away', 'triggered'])
+    r.reconnect()
+    assert render_panel(panel_config(r), r.values('lab/status')[-1]) == 'armed_away'
+    assert r.values('lab/status')[-1]['outputs'] == [0, 1]
+    assert r.values('lab/LWT')[-1] == 'online'
+    r.feed(r.system(mode=0), r.outputs())
+    r.bridge._poll()
+    assert render_panel(config, r.values('lab/status')[-1]) == 'disarmed'
+
+
+def test_missing_required_output_sample_cannot_authorize_commands(rig, monkeypatch):
+    server._settings.trigger_from_outputs = False
+    monkeypatch.setattr(rig.bridge._alarm, 'get_outputs', Mock(return_value=None))
+    rig.feed(rig.system())
+    with pytest.raises(pima.Error):
+        rig.bridge._poll()
+    assert not rig.bridge.is_available()
+    assert not rig.values('lab/status')
+
+
+def test_external_trigger_still_requires_verified_outputs_when_polled(rig):
+    r = rig
+    server._settings.trigger_from_outputs = False
+    r.feed(r.system(), r.outputs(1))
+    r.bridge._poll()
+    r.feed(r.system(opened=1), r.outputs(0, 14))
+    with pytest.raises(pima.Error):
+        r.bridge._poll()
+    assert [v['outputs'] for v in r.values('lab/status')] == [[0]]
+    assert r.values('lab/zones')[-1]['open zones'] == [1]
+
+
+@pytest.mark.parametrize('poll,physical', [(True, True), (True, False), (False, True), (False, False)])
+def test_discovery_only_allows_explicit_external_states(rig, poll, physical):
+    server._settings.poll_outputs = poll
+    server._settings.trigger_from_outputs = physical
+    config = panel_config(rig)
+    for text in ('triggered', 'arming', 'disarming'):
+        assert render_panel(config, text) == ('unknown' if poll and physical else text)
+    for invalid in ('disarmed', 'armed_away', 'disarm', 'unexpected', '', 'TRIGGERED', {}, None):
+        assert render_panel(config, invalid) == 'unknown'
+    for mode, expected in [('home1', 'armed_home'), ('home2', 'armed_night'),
+                           ('full_arm', 'armed_away'), ('disarm', 'disarmed')]:
+        data = {'partitions': {'1': mode}, 'outputs': [0], 'alarmed zones': [1]}
+        assert render_panel(config, data) == ('triggered' if poll and physical else expected)
+        data['outputs'] = []
+        assert render_panel(config, data) == expected
+        data.pop('outputs')
+        assert render_panel(config, data) == ('unknown' if poll and physical else expected)
+
+
+def test_unchanged_status_updates_only_timestamp_and_reconnect_preserves_it(rig):
+    r = rig
+    for _ in range(2):
+        r.feed(r.system(), r.outputs())
+        r.bridge._poll()
+    stamps = [datetime.fromisoformat(s) for s in r.values('lab/last_success')]
+    assert len(stamps) == 2 and stamps[1] - stamps[0] == timedelta(seconds=1)
+    assert stamps[1].tzinfo == timezone.utc
+    assert len(r.values('lab/status')) == len(r.values('lab/zones')) == 1
+    r.advance(2)
+    r.reconnect()
+    assert r.values('lab/last_success')[-1] == r.values('lab/last_success')[-2]
+    assert r.values('lab/LWT') == ['online', 'offline', 'online']
+    assert len(r.values('lab/status')) == len(r.values('lab/zones')) == 2
+
+
+def test_recovery_between_watchdog_ticks(rig):
+    r = rig
+    r.feed(r.system(), r.outputs(1))
+    r.bridge._poll()
+    r.advance(server.STATUS_TTL - 1)  # age is measured at SYSTEM reception
+    r.reconnect()
+    assert not r.bridge.is_available()
+    assert r.values('lab/LWT')[-1] == 'offline'
+    assert len(r.values('lab/status')) == 1
+    r.feed(r.system(), r.outputs(1))
+    r.bridge._poll()
+    r.bridge.check_availability()
+    assert r.values('lab/LWT')[-1] == 'online'
+    assert len(r.values('lab/zones')) == 2
+    assert [topic for topic, _, _ in r.events][-3:] == ['lab/zones', 'lab/status', 'lab/LWT']
+    r.advance(server.STATUS_TTL)
+    r.bridge.check_availability()
+    assert r.values('lab/LWT')[-1] == 'offline'
+
+
+@pytest.mark.parametrize('fault', ['bad_crc', 'short', 'logout', 'type', 'address', 'partition'])
+def test_untrusted_intermediate_never_refreshes_reading(rig, fault):
+    r = rig
+    bad = {
+        'bad_crc': r.system(opened=1)[:-2] + b'\x00\x00',
+        'short': r.frame(5, 1, b'\x01'),
+        'logout': r.system(opened=1, authenticated=False),
+        'type': r.frame(15, 1, bytes(92)),
+        'address': r.frame(5, 1, bytes(92), address=1),
+        'partition': r.system(opened=1, mode=99),
+    }[fault]
+    r.feed(r.system(), bad)
+    with pytest.raises(pima.Error):
+        r.bridge._poll()
+    assert len(r.values('lab/last_success')) == 1
+    assert r.values('lab/zones') == [{'open zones': [], 'alarmed zones': []}]
+    assert not r.values('lab/status')
+    assert not r.bridge.is_available()
+
+
+@pytest.mark.parametrize('fault', ['wrong_type', 'address', 'channel', 'empty', 'timeout', 'extra_status'])
+def test_broken_outputs_cannot_clear_triggered_or_keep_panel_online(rig, monkeypatch, fault):
+    r = rig
+    r.feed(r.system(), r.outputs(1))
+    r.bridge._poll()
+    bad = {
+        'wrong_type': r.outputs(0, 14),
+        'address': r.frame(15, 3, b'\x00', address=1),
+        'channel': r.frame(15, 2, b'\x00'),
+        'empty': r.frame(15, 3, b''),
+        'timeout': b'',
+        'extra_status': r.system() + r.system(opened=1),
+    }[fault]
+    r.feed(r.system(opened=1), bad)
+    monkeypatch.setattr(r.bridge._halt, 'wait', lambda delay: r.bridge.stop())
+    r.bridge.run()
+    assert r.values('lab/LWT') == ['online', 'offline']
+    assert [s['outputs'] for s in r.values('lab/status')] == [[0]]
+    assert not r.bridge.is_available()
+    assert len(r.values('send')) <= 6
+
+
+def test_late_outputs_cannot_make_an_old_system_read_fresh(rig, monkeypatch):
+    r = rig
+    r.feed(r.system())
+    def delayed_outputs(on_status):
+        r.advance(server.STATUS_TTL)
+        return set()
+    monkeypatch.setattr(r.bridge._alarm, 'get_outputs', delayed_outputs)
+    r.bridge._poll()
+    assert len(r.values('lab/last_success')) == 1
+    assert not r.values('lab/status')
+    assert r.values('lab/LWT') == ['offline']
+    assert not r.bridge.is_available()
+
+
+def test_arm_result_does_not_overwrite_newer_intermediate_status(rig, monkeypatch):
+    r = rig
+    r.feed(r.system(), r.outputs(1))
+    r.bridge._poll()
+    command = Mock(return_value=r.bridge.get_status())
+    monkeypatch.setattr(r.bridge._alarm, 'arm', command)
+    r.feed(r.system(opened=1, mode=2), r.outputs(1))
+    result = r.bridge.arm(pima.Arm.HOME1, {1})
+    command.assert_called_once_with(pima.Arm.HOME1, {1}, can_send=ANY)
+    assert result['partitions'][1] == 'home1'
+    assert result['open zones'] == {1}
+    assert result['outputs'] == {0}
+
+
+@pytest.fixture
+def queued(rig, monkeypatch):
+    """Start with a healthy session and a single pending command."""
+    r = rig
+    r.feed(r.system(mode=0), r.outputs())
+    r.bridge._poll()
+    r.events.clear()
+    commands = queue.Queue(maxsize=8)
+    stop = threading.Event()
+    monkeypatch.setattr(server, '_commands', commands)
+    monkeypatch.setattr(server, '_stop', stop)
+    monkeypatch.setattr(server, '_command_limit', server.RateLimit(30, 60))
+    done = commands.task_done
+
+    def finish():
+        done()
+        stop.set()
+
+    monkeypatch.setattr(commands, 'task_done', finish)
+    server.enqueue_command({'command': 'arm', 'mode': 'full_arm'})
+    return r
+
+
+@pytest.mark.parametrize('wait,expected', [(1.25, True), (2.99, True), (3, False), (4, False)])
+def test_queue_and_poll_share_dispatch_deadline(queued, monkeypatch, wait, expected):
+    r = queued
+    r.advance(2)  # Already spent part of the five seconds in the queue.
+    lock = Mock()
+
+    def acquire(timeout):
+        r.advance(min(wait, timeout))
+        return wait <= timeout
+
+    lock.acquire.side_effect = acquire
+    monkeypatch.setattr(r.bridge, '_alarm_lock', lock)
+    r.feed(r.system(mode=0), r.system(mode=1), r.outputs())
+    server.command_worker()
+    lock.acquire.assert_called_once_with(timeout=3)
+    assert lock.release.call_count == int(wait <= 3)
+    assert r.values('send').count(b'\x19\x01') == int(expected)
+    assert r.bridge.is_available()
+    if expected:
+        # The response may finish after the deadline. Never send the command again.
+        assert r.bridge.get_status()['partitions'][1] == 'full_arm'
+    else:
+        assert not r.values('send')
+
+
+@pytest.mark.parametrize('cancel', ['expire', 'stop', 'offline'])
+def test_cancel_during_initial_read_never_sends_physical_command(queued, monkeypatch, cancel):
+    r = queued
+    alarm = r.bridge._alarm
+    r.feed(r.system(mode=0))
+    read = alarm._read_message
+
+    def slow_read():
+        msg = read()
+        if cancel == 'expire':
+            r.advance(server.COMMAND_TTL)
+        elif cancel == 'stop':
+            server._stop.set()
+        else:
+            r.bridge._invalidate()
+        return msg
+
+    monkeypatch.setattr(alarm, '_read_message', slow_read)
+    server.command_worker()
+    assert r.values('send') == [b'\x05\x00']  # Idle acknowledgement only
+    assert not r.bridge._alarm_lock.locked()
+    assert r.bridge.is_available() == (cancel != 'offline')
+
+
+def test_missing_reply_after_dispatch_is_never_retried(queued):
+    r = queued
+    r.feed(r.system(mode=0))
+    server.command_worker()
+    assert r.values('send').count(b'\x19\x01') == 1
+    assert not r.bridge.is_available()
+    assert not r.bridge._alarm_lock.locked()
+
+
+def test_plain_mqtt_client_with_explicit_local_exception(rig):
+    client = server.create_mqtt_client(server._settings)
+    assert not client.is_connected()
+    assert client._ssl_context is None

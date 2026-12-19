@@ -1,56 +1,22 @@
-name: Actualizar CHANGELOG automáticamente
-
+name: Prepare changelog artifact
 on:
   release:
     types: [published]
-    
   workflow_dispatch:
-    inputs:
-        motivo:
-          description: 'Ejecución manual'
-          required: false
-
-
 permissions:
-  contents: write
-
+  contents: read
 jobs:
-  update-changelog:
+  render:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Desplegar código
-        uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
-          # Forzamos la descarga de la rama principal en lugar de la etiqueta de la release
-          ref: main
-
-      - name: Actualizar archivo CHANGELOG.md
-        run: |
-          # 1. Obtener la fecha actual en formato AAAA-MM-DD
-          FECHA=$(date +%Y-%m-%d)
-          
-          # 2. Crear el archivo si no existe
-          touch CHANGELOG.md
-          
-          # 3. Guardar el contenido actual temporalmente
-          cat CHANGELOG.md > old_changelog.txt
-          
-          # 4. Escribir el título con la versión, la fecha y las notas nativas de GitHub
-          echo -e "# Versión ${{ github.event.release.tag_name }} ($FECHA)\n" > CHANGELOG.md
-          echo -e "${{ github.event.release.body }}\n" >> CHANGELOG.md
-          
-          # 5. Volver a añadir el historial antiguo debajo
-          cat old_changelog.txt >> CHANGELOG.md
-          
-          # 6. Limpiar archivo temporal
-          rm old_changelog.txt
-
-      - name: Subir cambios al repositorio
-        run: |
-          git config --global user.name "github-actions[bot]"
-          git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add CHANGELOG.md
-          git commit -m "chore: actualizar CHANGELOG.md para la versión ${{ github.event.release.tag_name }} [skip ci]"
-          # Especificamos explícitamente el destino del push hacia la rama remota
-          git push origin main
+          persist-credentials: false
+      - name: Render release fields as data
+        run: python scripts/render_changelog.py --event "$GITHUB_EVENT_PATH" --changelog CHANGELOG.md --output /tmp/CHANGELOG.md
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: proposed-changelog
+          path: /tmp/CHANGELOG.md
+          retention-days: 7

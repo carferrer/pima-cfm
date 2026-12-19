@@ -22,277 +22,599 @@ You should have received a copy of the GNU General Public License
 along with this program.  If not, see <https://www.gnu.org/licenses/>.
 """
 
-__author__ = 'droreiger@gmail.com (Dror Eiger)'
-__version__ = '0.7.3.0'
-
 import argparse
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from collections import deque
+import copy
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hmac
 import json
 import logging
-import logging.handlers
-import re
 import os
-import paho.mqtt.client as mqtt
+import queue
+import signal
 import socket
 import ssl
-import sys
-try:
-  from systemd.journal import JournalHandler
-except:
-  JournalHandler = None
 import threading
 import time
-import typing
-from urllib.parse import parse_qs, urlparse, ParseResult
-import _thread
 
+import paho.mqtt.client as mqtt
 import pima
+from pima_config import Settings, load_settings
+
+MAX_PAYLOAD = 4096
+STATUS_TTL = 15
+COMMAND_TTL = 5
+_settings = Settings()
+_pima_server = None
+_mqtt_client = None
+_mqtt_topics = {}
+_commands = queue.Queue(maxsize=8)
+_stop = threading.Event()
+
+
+class CommandError(ValueError):
+    def __init__(self, message, status=400):
+        super().__init__(message)
+        self.status = status
+
+
+class RateLimit:
+    def __init__(self, limit, period):
+        self.limit, self.period = limit, period
+        self.events = deque()
+        self.lock = threading.Lock()
+
+    def take(self):
+        with self.lock:
+            now = time.monotonic()
+            while self.events and self.events[0] <= now - self.period:
+                self.events.popleft()
+            if len(self.events) >= self.limit:
+                raise CommandError('Command rate limit exceeded.', 429)
+            self.events.append(now)
+
+
+_command_limit = RateLimit(30, 60)
+_code_limit = RateLimit(5, 60)
+
+
+def parse_command(payload):
+    if len(payload) > MAX_PAYLOAD:
+        raise CommandError('Payload too large.', 413)
+    try:
+        value = json.loads(payload)
+    except (ValueError, UnicodeError, RecursionError):
+        raise CommandError('Invalid JSON.') from None
+    if not isinstance(value, dict):
+        raise CommandError('Expected a JSON object.')
+    return value
+
+
+def validate_command(query, *, from_mqtt=False):
+    if not isinstance(query, dict):
+        raise CommandError('Expected a command object.')
+    command = query.get('command')
+    if command == 'status':
+        if set(query) != {'command'}:
+            raise CommandError('Unexpected status fields.')
+        return None, None
+    if command != 'arm' or set(query) - {'command', 'mode', 'partitions', 'code'}:
+        raise CommandError('Invalid command.')
+    mode = query.get('mode')
+    if not isinstance(mode, str) or mode.upper() not in pima.Arm.__members__:
+        raise CommandError('Invalid arm mode.')
+    mode = pima.Arm[mode.upper()]
+    parts = query.get('partitions', [1])
+    if (not isinstance(parts, list) or not 1 <= len(parts) <= 16
+            or any(type(p) is not int or not 1 <= p <= 16 for p in parts)
+            or len(set(parts)) != len(parts)):
+        raise CommandError('Partitions must be distinct integers from 1 to 16.')
+    if mode == pima.Arm.DISARM:
+        if not _settings.allow_remote_disarm:
+            raise CommandError('Remote disarming is disabled.', 403)
+        # Only the MQTT callback may opt in. Never infer the source from JSON.
+        if not from_mqtt and not _settings.command_code:
+            raise CommandError('Disarming requires a configured command code.', 403)
+    if _settings.command_code:
+        _code_limit.take()
+        code = query.get('code')
+        if not isinstance(code, str) or not code.isascii() or not hmac.compare_digest(
+                code, _settings.command_code):
+            raise CommandError('Invalid command code.', 403)
+    return mode, set(parts)
+
+
+def RunJsonCommand(query):
+    """Synchronous internal API with the same code requirements as HTTP."""
+    mode, parts = validate_command(query)
+    if _pima_server is None:
+        raise CommandError('Alarm unavailable.', 503)
+    if mode is None:
+        return _pima_server.get_status()
+    _command_limit.take()
+    return _pima_server.arm(mode, parts)
+
+
+def enqueue_command(query, *, from_mqtt=False):
+    mode, parts = validate_command(query, from_mqtt=from_mqtt)
+    if mode is None:
+        raise CommandError('Only arm commands may be queued.')
+    _command_limit.take()
+    try:
+        # Store only validated values, never the supplied code.
+        _commands.put_nowait((time.monotonic(), mode, parts))
+    except queue.Full:
+        raise CommandError('Command queue is full.', 429) from None
+
+
+def command_worker():
+    while not _stop.is_set():
+        try:
+            created, mode, parts = _commands.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        try:
+            deadline = created + COMMAND_TTL
+            if time.monotonic() >= deadline:
+                logging.warning('Expired queued command discarded.')
+                continue
+            if _pima_server is not None:
+                # The queue, lock and initial protocol read share one deadline.
+                _pima_server.arm(mode, parts, deadline=deadline)
+        except pima.CommandCancelled:
+            logging.warning('Command expired or cancelled before transmission.')
+        except pima.Error:
+            logging.warning('Alarm command failed; it was not retried.')
+        finally:
+            _commands.task_done()
 
 
 class AlarmServer(threading.Thread):
-  """Class maintaining the current status and sends commands to the alarm."""
+    def __init__(self):
+        super().__init__(name='PIMA poller', daemon=True)
+        self._alarm = None
+        self._alarm_lock = threading.Lock()
+        self._status_lock = threading.Lock()
+        self._status = None
+        self._last_success = 0
+        self._zones = None
+        self._last_read = None
+        self._online = None
+        self._halt = threading.Event()
 
-  _SERIAL_BASE = '/dev/serial/by-path'
+    def stop(self):
+        self._halt.set()
 
-  def __init__(self) -> None:
-    self._alarm: pima.Alarm = None
-    ipaddr: str = None
-    ipport: int = None
-    serialport: str = None
-    if _parsed_args.pima_host and _parsed_args.pima_port:
-      # Connected by ethernet
-      ipaddr = _parsed_args.pima_host
-      ipport = _parsed_args.pima_port
-      logging.debug('IP Address: %s:%d.', ipaddr, ipport)
-    elif _parsed_args.serialport:
-      # Connected by Serial
-      serialport = _parsed_args.serialport
-      logging.debug('Port: %s.', serialport)
-    else:
-      # Connected by serial port
-      try:
-        ports = os.listdir(self._SERIAL_BASE)  # type: typing.List[str]
-      except IOError:
-        logging.exception('Failed to lookup serial port.')
-        sys.exit(1)
-      if not ports:
-        logging.error('Serial port is missing!')
-        sys.exit(1)
-      serialport = os.path.join(self._SERIAL_BASE, ports[0])
-      logging.debug('Port: %s.', serialport)
-    self._alarm_args = _parsed_args.zones, serialport, ipaddr, ipport  # type: tuple
-    try:
-      self._create_alarm()
-    except pima.Error:
-      logging.exception('Failed to create alarm object.')
-      sys.exit(1)
-    self._status_lock = threading.Lock()
-    self._status = None
-    self._outputs = None
-    self._alarm_lock = threading.Lock()
-    super(AlarmServer, self).__init__(name='PIMA Alarm Server')
+    def _disconnect(self):
+        if self._alarm is not None:
+            self._alarm._close()
+            self._alarm = None
 
-  def __del__(self) -> None:
-    if self._alarm:
-      del self._alarm
+    def _fresh(self):
+        # Called with _status_lock held. Only a complete sample authorizes commands.
+        return self._status is not None and time.monotonic() - self._last_success < STATUS_TTL
 
-  def run(self) -> None:
-    """Continuously query the alarm for status."""
-    consecutive_failures = 0
-    max_consecutive_failures = 3
-    recovery_delay = 2  # seconds
+    def _availability(self, available):
+        if self._online != available:
+            mqtt_publish_availability(available)
+            self._online = available
 
-    while True:
-      try:
-        with self._alarm_lock:
-          status = self._alarm.get_status()  # type: pima.Status
-          while not status['logged in']:
-            # Re-login if previous session ended.
-            status = self._alarm.login(_parsed_args.login)
-          try:
-            outputs = self._alarm.get_outputs()  # type: pima.Outputs
-          except pima.Error as e:
-            logging.debug('Failed to get outputs status: %r', e)
-            outputs = None
-          self._set_status(status, outputs)
+    def _invalidate(self):
+        with self._status_lock:
+            self._status = self._zones = None
+            self._last_success = 0
+            self._availability(False)
 
-        # Reset failure counter on successful operation
-        consecutive_failures = 0
-        time.sleep(1)
+    def check_availability(self):
+        with self._status_lock:
+            if not self._fresh():
+                self._availability(False)
 
-      except Exception as e:
-        consecutive_failures += 1
-        logging.exception('Exception raised by Alarm.')
+    def republish(self):
+        """Serialize MQTT reconnects with polling. Never timestamp a cached sample anew."""
+        with self._status_lock:
+            self._online = None
+            self._availability(False)
+            if self._last_read is not None:
+                mqtt_publish_read(self._last_read)
+            if self._fresh():
+                if self._zones is not None:
+                    mqtt_publish_zones(self._zones)
+                mqtt_publish_status(self._status)
+                self._availability(True)
 
-        if consecutive_failures >= max_consecutive_failures:
-          logging.error('Too many consecutive failures (%d). Exiting for clean restart.',
-                        consecutive_failures)
-          _thread.interrupt_main()
-          return
+    def is_available(self):
+        with self._status_lock:
+            return self._fresh()
 
+    def get_status(self):
+        with self._status_lock:
+            if not self._fresh():
+                raise pima.Error('Alarm status unavailable.')
+            return copy.deepcopy(self._status)
+
+    def _set_status(self, status, outputs, sampled_at=None):
+        if not status.get('logged in') or 'partitions' not in status:
+            raise pima.Error('Unauthenticated or incomplete alarm status.')
+        if outputs is None and _settings.poll_outputs:
+            raise pima.Error('Missing required output sample.')
+        status = copy.deepcopy(status)
+        # A skipped read is unknown. An empty set means a verified all-off sample.
+        status['outputs'] = None if outputs is None else set(outputs)
+        with self._status_lock:
+            changed = not self._fresh() or self._status != status
+            self._status = status
+            self._last_success = time.monotonic() if sampled_at is None else sampled_at
+            if not self._fresh():
+                self._availability(False)
+                return
+            # A broker may have restarted while the previous sample was stale.
+            # Restore even unchanged zones before declaring the panel online.
+            if self._online is False and self._zones is not None:
+                mqtt_publish_zones(self._zones)
+            if changed:
+                mqtt_publish_status(status)
+            self._availability(True)
+
+    def _process_status(self, status):
+        # Never combine new zones with guessed or cached siren bits. The two
+        # zone entities can update independently of the complete panel snapshot.
+        def observe(sample):
+            nonlocal status, sampled_at
+            if not sample.get('logged in') or not sample.get('partitions'):
+                raise pima.Error('Unauthenticated or incomplete alarm status.')
+            status = sample
+            sampled_at = time.monotonic()
+            timestamp = datetime.now(timezone.utc).isoformat(timespec='milliseconds')
+            zones = {key: sample[key] for key in ('open zones', 'alarmed zones')}
+            with self._status_lock:
+                if self._zones != zones:
+                    self._zones = zones
+                    mqtt_publish_zones(zones)
+                self._last_read = timestamp
+                mqtt_publish_read(timestamp)
+
+        sampled_at = None
+        observe(status)
+        outputs = self._alarm.get_outputs(on_status=observe) if _settings.poll_outputs else None
+        self._set_status(status, outputs, sampled_at)
+
+    def _poll(self):
+        if self._alarm is None:
+            self._alarm = pima.Alarm(_settings.zones, _settings.serialport or None,
+                                     _settings.pima_host or None, _settings.pima_port)
+        status = self._alarm.get_status()
+        for _ in range(3):
+            if status.get('logged in'):
+                break
+            if self._halt.is_set():
+                raise pima.Error('Stopping.')
+            status = self._alarm.login(_settings.login)
+        if not status.get('logged in'):
+            raise pima.Error('Alarm login failed.')
+        self._process_status(status)
+
+    def run(self):
+        delay = 1
         try:
-          with self._alarm_lock:
-            logging.info('Attempting to recover (attempt %d/%d)...', consecutive_failures,
-                         max_consecutive_failures)
-            time.sleep(recovery_delay)  # Add delay before recovery attempt
-            self._create_alarm()
-            # Test the connection immediately
-            self._status = self._alarm.get_status()
-            logging.info('Recovery successful. New status: %s', self._status)
-        except Exception as recovery_error:
-          logging.exception('Recovery attempt failed:')
-          # Don't exit immediately, let the consecutive_failures counter handle it
-          time.sleep(recovery_delay)  # Add delay before next iteration
+            while not self._halt.is_set():
+                with self._alarm_lock:
+                    try:
+                        self._poll()
+                        delay = 1
+                    except pima.Error:
+                        # Invalidate before a waiting command can use this session.
+                        self._invalidate()
+                        self._disconnect()
+                        logging.warning('Alarm unavailable; reconnecting after backoff.')
+                        delay = min(delay * 2, 60)
+                self._halt.wait(delay)
+        finally:
+            self._invalidate()
+            with self._alarm_lock:
+                self._disconnect()
 
-  def get_status(self) -> pima.Status:
-    """Gets the internally stored alarm status."""
-    with self._status_lock:
-      return self._status
+    def arm(self, mode, parts, *, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + COMMAND_TTL
 
-  def arm(self, mode: pima.Arm, partitions: pima.Partitions) -> pima.Status:
-    """Arms (or disarms) the alarm, returning the status."""
-    with self._alarm_lock:
-      status = self._alarm.arm(mode, partitions)  # type: pima.Status
-      self._set_status(status)
-      return status
+        def can_send():
+            return (not self._halt.is_set() and not _stop.is_set()
+                    and self._alarm is not None and self.is_available()
+                    and time.monotonic() < deadline)
 
-  def _set_status(self, status: pima.Status, outputs: typing.Optional[pima.Outputs] = None) -> None:
-    with self._status_lock:
-      if self._status == status and (outputs is None or self._outputs == outputs):
-        return  # No update, ignore.
-      self._status = status.copy()
-      # If did not get outputs status, retain the existing one.
-      if outputs is None and self._outputs is not None:
-        outputs = self._outputs
-      self._outputs = outputs
-      # Don't pass None to MQTT.
-      if outputs is None:
-        outputs = pima.Outputs()
-    status['outputs'] = outputs
-    logging.info('Status: %s.', status)
-    mqtt_publish_status(status)
-
-  def _create_alarm(self) -> None:
-    self._alarm = pima.Alarm(*self._alarm_args)  # type: pima.Alarm
-    self._status = self._alarm.get_status()  # type: pima.Status
-    logging.info('Status: %s.', self._status)
-    while not self._status['logged in']:
-      self._status = self._alarm.login(_parsed_args.login)
-      logging.info('Status: %s.', self._status)
-
-
-def RunJsonCommand(query: dict) -> dict:
-  _CMD_STATUS = 'status'
-  _CMD_ARM = 'arm'
-  if not _pima_server:
-    return {'error': 'No server.'}
-  try:
-    command = query['command']
-  except KeyError:
-    return {'error': 'Missing command.'}
-  if isinstance(command, list):
-    command = command[0]
-  if command == _CMD_STATUS:
-    return _pima_server.get_status()
-  if command == _CMD_ARM:
-    try:
-      mode = query['mode']
-      if isinstance(mode, list):
-        mode = mode[0]
-      mode = pima.Arm[mode.upper()]
-    except KeyError:
-      return {'error': 'Invalid arm mode.'}
-    partitions = pima.Partitions({int(p) for p in query.get('partitions', ['1'])})
-    return _pima_server.arm(mode, partitions)
-  return {'error': 'Invalid command.'}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not self._alarm_lock.acquire(timeout=remaining):
+            raise pima.CommandCancelled('Expired waiting for the alarm.')
+        try:
+            if not can_send():
+                raise pima.CommandCancelled('Command no longer valid.')
+            status = self._alarm.arm(mode, parts, can_send=can_send)
+            self._process_status(status)
+            return self.get_status()
+        except pima.CommandCancelled:
+            # No physical command was sent. Keep a healthy session intact.
+            raise
+        except pima.Error:
+            self._invalidate()
+            self._disconnect()
+            raise
+        finally:
+            self._alarm_lock.release()
 
 
 class JsonEncoder(json.JSONEncoder):
-  """Class for JSON encoding."""
-
-  def default(self, obj):
-    if isinstance(obj, set):
-      return list(obj)
-    return json.JSONEncoder.default(self, obj)
+    def default(self, obj):
+        if isinstance(obj, set):
+            return sorted(obj)
+        return super().default(obj)
 
 
-def to_json(data: dict) -> bytes:
-  """Encode the provided dictionary as JSON."""
-  return bytes(json.dumps(data, cls=JsonEncoder), 'utf-8')
+def to_json(data):
+    return json.dumps(data, cls=JsonEncoder).encode('utf-8')
 
 
-def from_json(data: bytes) -> dict:
-  """Encode the provided dictionary as JSON."""
-  return json.loads(data.decode('utf-8'))
+class BoundedHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, handler, tls_context=None):
+        self.slots = threading.BoundedSemaphore(8)
+        self.tls_context = tls_context
+        if address[0] == '::1':
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler)
+
+    def process_request(self, request, address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, address):
+        # Absolute deadline covers slow headers, bodies and TLS handshakes.
+        def expire():
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        timer = threading.Timer(10, expire)
+        timer.daemon = True
+        timer.start()
+        try:
+            request.settimeout(3)
+            if self.tls_context:
+                request = self.tls_context.wrap_socket(
+                    request, server_side=True, do_handshake_on_connect=False)
+                request.settimeout(3)
+                request.do_handshake()
+            super().process_request_thread(request, address)
+        except (OSError, ssl.SSLError):
+            self.shutdown_request(request)
+        finally:
+            timer.cancel()
+            self.slots.release()
+
+    def handle_error(self, request, address):
+        # Never print request objects or arbitrary exception contents.
+        logging.warning('HTTP request failed.')
 
 
 class HTTPRequestHandler(BaseHTTPRequestHandler):
-  """Handler for PIMA alarm http requests."""
-  _PIMA_URL = '/pima'
+    server_version = 'PIMA'
+    sys_version = ''
 
-  def do_HEAD(self) -> None:
-    """Return a JSON header."""
-    self.send_response(200)
-    self.send_header('Content-type', 'application/json')
-    self.end_headers()
+    def log_message(self, format, *args):
+        # BaseHTTPRequestHandler otherwise logs the entire URL, including old keys.
+        logging.debug('HTTP request completed.')
 
-  def do_GET(self) -> None:
-    """Vaildate and run the request."""
-    self.do_HEAD()
-    logging.debug('Request: %s', self.path)
-    parsed_url = urlparse(self.path)
-    query = parse_qs(parsed_url.query)
-    if not self.is_valid_url(parsed_url.path, query) or not _pima_server:
-      self.write_json({'error': 'Invalid URL.'})
-      return
+    def send_error(self, code, message=None, explain=None):
+        self.write_json({'error': 'Invalid HTTP request.'}, code)
+
+    def write_json(self, data, status=200):
+        body = to_json(data)
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Connection', 'close')
+        self.end_headers()
+        self.close_connection = True
+        if self.command != 'HEAD':
+            self.wfile.write(body)
+
+    def _authenticate(self):
+        if self.path not in ('/pima', '/pima/status'):
+            raise CommandError('Not found. Query-string credentials are not supported.', 404)
+        supplied = self.headers.get_all('Authorization', [])
+        expected = 'Bearer ' + _settings.key
+        if (len(supplied) != 1 or not _settings.key or not hmac.compare_digest(
+                supplied[0].encode('utf-8'), expected.encode('utf-8'))):
+            raise CommandError('Unauthorized.', 401)
+
+    def do_GET(self):
+        try:
+            self._authenticate()
+            if self.path != '/pima/status':
+                raise CommandError('Use POST for commands.', 405)
+            self.write_json(RunJsonCommand({'command': 'status'}))
+        except CommandError as exc:
+            self.write_json({'error': str(exc)}, exc.status)
+        except pima.Error:
+            self.write_json({'error': 'Alarm unavailable.'}, 503)
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_POST(self):
+        try:
+            self._authenticate()
+            if self.path != '/pima':
+                raise CommandError('Not found.', 404)
+            if self.headers.get('Transfer-Encoding') or len(self.headers.get_all('Content-Length', [])) != 1:
+                raise CommandError('One Content-Length is required.', 411)
+            raw_length = self.headers['Content-Length']
+            if len(raw_length) > 4:
+                raise CommandError('Payload too large.', 413)
+            if not raw_length.isascii() or not raw_length.isdigit():
+                raise CommandError('Invalid Content-Length.')
+            length = int(raw_length)
+            if not 0 < length <= MAX_PAYLOAD:
+                raise CommandError('Payload too large or empty.', 413)
+            if self.headers.get_content_type() != 'application/json':
+                raise CommandError('Expected application/json.', 415)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise CommandError('Incomplete body.')
+            enqueue_command(parse_command(body))
+            self.write_json({'accepted': True}, 202)
+        except CommandError as exc:
+            self.write_json({'error': str(exc)}, exc.status)
+
+
+def mqtt_on_connect(client, userdata, flags, reason_code, properties):
+    if reason_code.is_failure:
+        logging.warning('MQTT connection refused.')
+        return
+    if _pima_server is not None:
+        _pima_server.republish()
+    mqtt_publish_discovery()
+    client.subscribe(_mqtt_topics['sub'], qos=0)
+
+
+def mqtt_on_message(client, userdata, message):
+    # Neither a reconnect nor QoS redelivery may replay a physical command.
+    if message.topic != _mqtt_topics['sub'] or message.retain or message.dup:
+        return
     try:
-      self.write_json(RunJsonCommand(query))
-    except pima.Error:
-      logging.exception('Failed to run command.')
-      self.write_json({'error': 'Failed to run command.'})
-      sys.exit(1)
-
-  def write_json(self, data: dict) -> None:
-    """Send out the provided data dict as JSON."""
-    logging.debug('Response: %r', data)
-    self.wfile.write(to_json(data))
-
-  @classmethod
-  def is_valid_url(cls, path: str, query: dict) -> bool:
-    """Validate the provided URL."""
-    if path != cls._PIMA_URL:
-      return False
-    if query.get('key', [''])[0] != _parsed_args.key:
-      return False
-    return True
+        query = parse_command(message.payload)
+        if query.get('command') == 'status':
+            validate_command(query)
+            return  # Poller owns status; requests cannot overwrite retained state.
+        enqueue_command(query, from_mqtt=True)
+    except CommandError:
+        logging.warning('MQTT command rejected.')
+    except Exception:
+        # Last-resort isolation of the MQTT network thread. Never log the payload.
+        logging.error('MQTT command processing failed.')
 
 
-def mqtt_on_connect(client: mqtt.Client, userdata, flags, rc):
-  logging.debug('Connected to MQTT at %s:%d', _parsed_args.mqtt_host, _parsed_args.mqtt_port)
-
-  mqtt_publish_discovery()
-  mqtt_publish_lwt_online()
-
-  client.subscribe(_mqtt_topics['sub'])
-
-  logging.debug('Completed registration to MQTT')
+def mqtt_on_disconnect(client, userdata, disconnect_flags, reason_code, properties):
+    logging.warning('MQTT disconnected; automatic backoff will reconnect.')
 
 
-def mqtt_on_message(client: mqtt.Client, userdata, message: mqtt.MQTTMessage):
-  try:
-    mqtt_publish_status(RunJsonCommand(from_json(message.payload)))
-  except pima.Error:
-    logging.exception('Failed handling MQTT message')
+def mqtt_publish_zones(zones):
+    if _mqtt_client is not None:
+        _mqtt_client.publish(_mqtt_topics['zones'], payload=to_json(zones), retain=True)
 
 
-def mqtt_on_disconnect(client: mqtt.Client, userdata, rc):
-  logging.info('Disconnected from MQTT: %d', rc)
-  mqtt_connect()
+def mqtt_publish_read(timestamp):
+    if _mqtt_client is not None:
+        _mqtt_client.publish(_mqtt_topics['last_success'], payload=timestamp, retain=True)
 
 
-def mqtt_publish_status(status: dict) -> None:
-  if _mqtt_client:
-    _mqtt_client.publish(_mqtt_topics['pub'], payload=to_json(status), retain=True)
+def mqtt_publish_status(status):
+    if _mqtt_client is not None and isinstance(status, dict) and 'partitions' in status:
+        _mqtt_client.publish(_mqtt_topics['pub'], payload=to_json(status), retain=True)
+
+
+def mqtt_publish_availability(available):
+    if _mqtt_client is not None:
+        _mqtt_client.publish(_mqtt_topics['lwt'],
+                             payload='online' if available else 'offline', retain=True)
+
+
+def panel_template(settings):
+    """Select one authority for triggered while keeping the same MQTT panel."""
+    if settings.poll_outputs and settings.trigger_from_outputs:
+        # Never treat a missing output sample as confirmation that sirens are off.
+        source = (
+            "{% if value_json is not defined or value_json is not mapping "
+            "or value_json.get('outputs') is not sequence "
+            "or value_json.outputs is string or value_json.outputs is mapping %}unknown"
+            "{% elif 0 in value_json.outputs or 1 in value_json.outputs %}triggered"
+        )
+    else:
+        # A trusted automation publishes plain, non-retained events on /status.
+        # Its mute decision must not be bypassed by either output or zone bits.
+        source = (
+            "{% if value is defined and value in ('triggered', 'arming', 'disarming') %}{{ value }}"
+            "{% elif value_json is not defined or value_json is not mapping %}unknown"
+        )
+    return source + (
+        "{% elif value_json.get('partitions') is not mapping %}unknown"
+        "{% elif value_json.partitions.get('1') == 'home1' %}armed_home"
+        "{% elif value_json.partitions.get('1') == 'home2' %}armed_night"
+        "{% elif value_json.partitions.get('1') == 'full_arm' %}armed_away"
+        "{% elif value_json.partitions.get('1') == 'disarm' %}disarmed"
+        "{% else %}unknown{% endif %}"
+    )
+
+
+def _check_old_panel(client, canonical, legacy, expected):
+    """Opt-in maintenance only, with discovery consumers disconnected.
+
+    Read the specific retained records back from the broker. A local publish
+    result or PUBACK alone cannot establish that the replacement was stored.
+    Each clean-session reconnect installs a fresh check.
+    """
+    deadline = time.monotonic() + 15
+    pending = {canonical, legacy}
+
+    def stop():
+        pending.clear()
+        for topic in (canonical, legacy):
+            client.message_callback_remove(topic)
+        client.unsubscribe([canonical, legacy])
+
+    def inspect_record(client, userdata, message):
+        if not pending:
+            return
+        valid = (message.retain and not message.dup and message.topic in pending
+                 and time.monotonic() < deadline)
+        if valid and message.topic == canonical:
+            valid = message.payload == expected
+        elif valid:
+            valid = _same_panel(message.payload, expected)
+        if not valid:
+            stop()
+            logging.warning('Panel discovery cleanup skipped: retained records not verified.')
+            return
+        pending.remove(message.topic)
+        if not pending:
+            stop()
+            # QoS 0 prevents Paho replaying a deletion after a reconnect.
+            # A retry must first recheck both records in the new session.
+            result = client.publish(legacy, payload=b'', qos=0, retain=True)
+            if result.rc != mqtt.MQTT_ERR_SUCCESS:
+                logging.warning('Could not queue legacy panel cleanup.')
+
+    for topic in (canonical, legacy):
+        client.message_callback_add(topic, inspect_record)
+    rc, _ = client.subscribe([(canonical, 1), (legacy, 1)])
+    if rc != mqtt.MQTT_ERR_SUCCESS:
+        stop()
+        logging.warning('Could not check retained panel discovery.')
+
+
+def _same_panel(payload, expected):
+    """Accept only the previous bridge's identity and exact MQTT endpoints."""
+    if not payload or len(payload) > 16384:
+        return False
+    try:
+        old = json.loads(payload)
+        new = json.loads(expected)
+    except (ValueError, RecursionError):
+        return False
+    return (isinstance(old, dict) and isinstance(old.get('device'), dict)
+            and old['device'].get('identifiers') == new['device']['identifiers']
+            and all(old.get(key) == new[key] for key in
+                    ('unique_id', 'state_topic', 'command_topic', 'availability_topic')))
 
 
 def mqtt_publish_discovery() -> None:
@@ -300,9 +622,19 @@ def mqtt_publish_discovery() -> None:
     device_info = {
         'identifiers': [f'pima_alarm'],
         'manufacturer': f'PIMA',
-        'model': f'Hunter Pro 8{_parsed_args.zones}',
+        'model': f'Hunter Pro 8{_settings.zones}',
         'name': 'PIMA Alarm',
     }
+    _mqtt_client.publish(
+        _mqtt_topics['discovery'].format('sensor/pima_alarm_last_success'),
+        payload=to_json({
+            'name': 'Última lectura correcta',
+            'unique_id': 'pima_alarm_last_success',
+            'device': device_info,
+            'device_class': 'timestamp',
+            'entity_category': 'diagnostic',
+            'state_topic': _mqtt_topics['last_success'],
+        }), retain=True)
     alarm_config = {
         'name':
             None,
@@ -317,16 +649,11 @@ def mqtt_publish_discovery() -> None:
         'availability_topic':
             _mqtt_topics['lwt'],
         'code_arm_required':
-            False,
+            bool(_settings.command_code),
         'code_disarm_required':
-            False,
-        'supported_features': ['arm_home', 'arm_away', 'arm_night','trigger'],
-        'value_template':
-            """{% if 0 in value_json['outputs'] or 1 in value_json['outputs'] %}triggered{%
-                              elif value_json['partitions']['1'] == 'home1' %}armed_home{%
-                              elif value_json['partitions']['1'] == 'home2' %}armed_night{%
-                              elif value_json['partitions']['1'] == 'full_arm' %}armed_away{%
-                              else %}disarmed{% endif %}""",
+            bool(_settings.command_code),
+        'supported_features': ['arm_home', 'arm_away', 'arm_night'],
+        'value_template': panel_template(_settings),
         'payload_disarm':
             '{"command": "arm", "mode": "disarm"}',
         'payload_arm_home':
@@ -336,13 +663,27 @@ def mqtt_publish_discovery() -> None:
         'payload_arm_away':
             '{"command": "arm", "mode": "full_arm"}'
     }
-    _mqtt_client.publish(_mqtt_topics['discovery'].format('alarm_control_panel/pima_alarm'),
-                         payload=to_json(alarm_config),
-                         retain=True)
-    for i in range(1, min(_parsed_args.mqtt_discovery_max_zone, _parsed_args.zones) + 1):
-      old_open_topic = os.path.join(_parsed_args.mqtt_discovery_prefix,
+    if _settings.command_code:
+      # REMOTE_CODE asks HA to forward the code; the secret is never published.
+      alarm_config['code'] = 'REMOTE_CODE'
+      alarm_config['payload_disarm'] = 'disarm'
+      alarm_config['payload_arm_home'] = 'home1'
+      alarm_config['payload_arm_night'] = 'home2'
+      alarm_config['payload_arm_away'] = 'full_arm'
+      alarm_config['command_template'] = (
+          '{{ {"command": "arm", "mode": action, "code": code} | tojson }}')
+    alarm_config['retain'] = False
+    alarm_config['qos'] = 0
+    canonical = _mqtt_topics['discovery'].format('alarm_control_panel')
+    panel_payload = to_json(alarm_config)
+    publication = _mqtt_client.publish(canonical, payload=panel_payload, retain=True)
+    if _settings.cleanup_legacy_panel and publication.rc == mqtt.MQTT_ERR_SUCCESS:
+      legacy = _mqtt_topics['discovery'].format('alarm_control_panel/pima_alarm')
+      _check_old_panel(_mqtt_client, canonical, legacy, panel_payload)
+    for i in range(1, min(_settings.mqtt_discovery_max_zone, _settings.zones) + 1):
+      old_open_topic = os.path.join(_settings.mqtt_discovery_prefix,
                                     'binary_sensor', f'open_zone_{i}', 'pima_alarm', 'config')
-      old_alarmed_topic = os.path.join(_parsed_args.mqtt_discovery_prefix,
+      old_alarmed_topic = os.path.join(_settings.mqtt_discovery_prefix,
                                        'binary_sensor', f'alarmed_zone_{i}', 'pima_alarm',
                                        'config')
       _mqtt_client.publish(old_open_topic, payload='', retain=True)
@@ -355,7 +696,7 @@ def mqtt_publish_discovery() -> None:
           'device':
             device_info,
           'state_topic':
-              _mqtt_topics['pub'],
+              _mqtt_topics['zones'],
           'availability_topic':
               _mqtt_topics['lwt'],
           'payload_on':
@@ -374,7 +715,7 @@ def mqtt_publish_discovery() -> None:
           'device':
             device_info,
           'state_topic':
-              _mqtt_topics['pub'],
+              _mqtt_topics['zones'],
           'availability_topic':
               _mqtt_topics['lwt'],
           'payload_on':
@@ -396,158 +737,122 @@ def mqtt_publish_discovery() -> None:
 
 
 
-def mqtt_publish_lwt_online() -> None:
-  if _mqtt_client:
-    logging.debug('Publishing online to LWT')
-    _mqtt_client.publish(_mqtt_topics['lwt'], payload='online', retain=True)
+
+def create_mqtt_client(settings):
+    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2,
+                         client_id=settings.mqtt_client_id or '', clean_session=True)
+    client.username_pw_set(settings.mqtt_user, settings.mqtt_pass)
+    if settings.mqtt_tls:
+        context = ssl.create_default_context(cafile=settings.mqtt_ca or None)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        if settings.mqtt_cert:
+            context.load_cert_chain(settings.mqtt_cert, settings.mqtt_key)
+        client.tls_set_context(context)
+    client.on_connect = mqtt_on_connect
+    client.on_message = mqtt_on_message
+    client.on_disconnect = mqtt_on_disconnect
+    client.reconnect_delay_set(min_delay=1, max_delay=60)
+    client.max_queued_messages_set(32)
+    client.will_set(_mqtt_topics['lwt'], payload='offline', retain=True)
+    return client
 
 
-def mqtt_connect() -> None:
-  if not _mqtt_client:
-    return
+def resolve_serial(settings):
+    if settings.pima_host or settings.serialport:
+        return
+    from pathlib import Path
+    ports = sorted(Path('/dev/serial/by-path').glob('*'))
+    if len(ports) != 1:
+        raise ValueError('Set serialport explicitly when no unique serial device is found.')
+    settings.serialport = str(ports[0])
 
-  logging.debug('Connecting to MQTT at %s:%d', _parsed_args.mqtt_host, _parsed_args.mqtt_port)
 
-  _mqtt_client.will_set(_mqtt_topics['lwt'], payload='offline', retain=True)
+def drop_privileges(serialport):
+    """Read config/TLS keys as root, then keep only the chosen serial-device group."""
+    if os.name != 'posix' or os.geteuid() != 0:
+        return
+    import pwd
+    user = pwd.getpwnam('pima')
+    groups = [os.stat(serialport).st_gid] if serialport else []
+    os.setgroups(groups)
+    os.setgid(user.pw_gid)
+    os.setuid(user.pw_uid)
 
-  while True:
+
+def main(argv=None):
+    global _settings, _pima_server, _mqtt_client, _mqtt_topics
+    parser = argparse.ArgumentParser(description='PIMA alarm bridge', allow_abbrev=False)
+    parser.add_argument('--options-file', default=os.environ.get('OPTIONS_FILE', '/data/options.json'))
+    args = parser.parse_args(argv)
+    httpd = None
+    http_thread = None
+    worker = None
     try:
-      _mqtt_client.connect(_parsed_args.mqtt_host, _parsed_args.mqtt_port)
-    except (socket.timeout, OSError):
-      logging.exception('Failed to connect to MQTT broker. Retrying in 5 seconds...')
-      time.sleep(5)
-    else:
-      break
-
-
-class LoginCodes(object):
-  """'Container' for all valid login codes."""
-
-  def __contains__(self, value) -> bool:
-    if not isinstance(value, str):
-      return False
-    return bool(re.fullmatch(r'\d{4,6}', value))
-
-  def __iter__(self):
-    yield '000000'
-
-
-def ParseArguments() -> argparse.Namespace:
-  """Parse command line arguments."""
-  arg_parser = argparse.ArgumentParser(description='JSON server for PIMA alarms.',
-                                       allow_abbrev=False)
-  arg_parser.add_argument('--ssl_cert', help='Path to SSL certificate file.')
-  arg_parser.add_argument('--ssl_key', default=None, help='Path to SSL key file.')
-  arg_parser.add_argument('-p', '--port', required=True, type=int, help='Port for the server.')
-  arg_parser.add_argument('-k', '--key', required=True, help='URL key to authenticate calls.')
-  arg_parser.add_argument('-l',
-                          '--login',
-                          required=True,
-                          choices=LoginCodes(),
-                          help='Login code to the PIMA alarm.')
-  arg_parser.add_argument('-z',
-                          '--zones',
-                          type=int,
-                          default=32,
-                          choices={32, 96, 144},
-                          help='Alarm supported zones.')
-  arg_parser.add_argument(
-      '--serialport',
-      default=None,
-      help='Serial port, e.g. /dev/serial0. Needed if connected directly through GPIO serial.')
-  arg_parser.add_argument('--pima_host',
-                          default=None,
-                          help='Pima alarm hostname or IP address. if connected by ethernet.')
-  arg_parser.add_argument('--pima_port',
-                          type=int,
-                          default=None,
-                          help='Pima alarm port. if connected by ethernet.')
-  arg_parser.add_argument('--mqtt_host', default=None, help='MQTT broker hostname or IP address.')
-  arg_parser.add_argument('--mqtt_port', type=int, default=1883, help='MQTT broker port.')
-  arg_parser.add_argument('--mqtt_client_id', default=None, help='MQTT client ID.')
-  arg_parser.add_argument('--mqtt_user', default=None, help='<user:password> for the MQTT channel.')
-  arg_parser.add_argument('--mqtt_topic', default='pima_alarm', help='MQTT topic.')
-  arg_parser.add_argument('--mqtt_discovery_prefix',
-                          default='homeassistant',
-                          help='MQTT discovery prefix for HomeAssistant.')
-  arg_parser.add_argument('--mqtt_discovery_max_zone',
-                          default=8,
-                          type=int,
-                          help='The highest number to enable for MQTT discovery ' +
-                          '(to avoid adding sensors for inoperative zones).')
-  arg_parser.add_argument('--log_level',
-                          default='WARNING',
-                          choices={'CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG'},
-                          help='Minimal log level.')
-  return arg_parser.parse_args()
+        _settings = load_settings(args.options_file)
+        logging.basicConfig(level=_settings.log_level, format='%(levelname)s %(message)s')
+        resolve_serial(_settings)
+        if _settings.mqtt_host:
+            _mqtt_topics = {
+                'pub': _settings.mqtt_topic + '/status',
+                'zones': _settings.mqtt_topic + '/zones',
+                'last_success': _settings.mqtt_topic + '/last_success',
+                'sub': _settings.mqtt_topic + '/command',
+                'lwt': _settings.mqtt_topic + '/LWT',
+                'discovery': _settings.mqtt_discovery_prefix + '/{}/pima_alarm/config',
+            }
+            _mqtt_client = create_mqtt_client(_settings)
+        tls_context = None
+        if _settings.http_enabled and _settings.ssl_cert:
+            tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls_context.load_cert_chain(_settings.ssl_cert, _settings.ssl_key or None)
+        # No network or serial operations have happened before dropping root.
+        drop_privileges(_settings.serialport)
+        if _settings.http_enabled:
+            httpd = BoundedHTTPServer((_settings.http_host, _settings.port),
+                                      HTTPRequestHandler, tls_context)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(sig, lambda *_: _stop.set())
+        _pima_server = AlarmServer()
+        _pima_server.start()
+        worker = threading.Thread(target=command_worker, name='PIMA commands', daemon=True)
+        worker.start()
+        if _mqtt_client is not None:
+            _mqtt_client.connect_async(_settings.mqtt_host, _settings.mqtt_port, keepalive=30)
+            _mqtt_client.loop_start()
+        if httpd is not None:
+            http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            http_thread.start()
+        while not _stop.wait(1):
+            _pima_server.check_availability()
+            if not _pima_server.is_alive():
+                logging.error('Alarm poller stopped unexpectedly.')
+                return 1
+    except (ValueError, OSError, KeyError):
+        # No exception repr: configuration and OS errors may contain secrets/paths.
+        logging.error('Startup failed. Check configuration, credentials, TLS and device permissions.')
+        return 1
+    finally:
+        _stop.set()
+        if httpd is not None:
+            if http_thread is not None:
+                httpd.shutdown()
+            httpd.server_close()
+        if _pima_server is not None:
+            _pima_server.stop()
+            _pima_server.join(timeout=10)
+        if worker is not None:
+            worker.join(timeout=2)
+        if _mqtt_client is not None:
+            result = _mqtt_client.publish(_mqtt_topics['lwt'], payload='offline', qos=1, retain=True)
+            try:
+                result.wait_for_publish(timeout=2)
+            except RuntimeError:
+                pass
+            _mqtt_client.disconnect()
+            _mqtt_client.loop_stop()
+    return 0
 
 
 if __name__ == '__main__':
-  _parsed_args = ParseArguments()  # type: argparse.Namespace
-
-  if os.environ.get('PLATFORM') == 'docker':
-    logging_handler = logging.StreamHandler(sys.stderr)
-  elif JournalHandler:
-    logging_handler = JournalHandler()
-  # Fallbacks when JournalHandler isn't available.
-  elif sys.platform == 'linux':
-    logging_handler = logging.handlers.SysLogHandler(address='/dev/log')
-  elif sys.platform == 'darwin':
-    logging_handler = logging.handlers.SysLogHandler(address='/var/run/syslog')
-  elif sys.platform.lower() in ['windows', 'win32']:
-    logging_handler = logging.handlers.SysLogHandler()
-  else:  # Unknown platform, revert to stderr
-    logging_handler = logging.StreamHandler(sys.stderr)
-  logging_handler.setFormatter(
-      logging.Formatter(fmt='{levelname[0]}{asctime}.{msecs:03.0f}  '
-                        '{filename}:{lineno}] {message}',
-                        datefmt='%m%d %H:%M:%S',
-                        style='{'))
-  logger = logging.getLogger()
-  logger.setLevel(_parsed_args.log_level)
-  logger.addHandler(logging_handler)
-
-  _pima_server = AlarmServer()  # type: AlarmServer
-  _pima_server.start()
-
-  _mqtt_client = None  # type: typing.Optional[mqtt.Client]
-  _mqtt_topics = {}  # type: typing.Dict[str, str]
-  if _parsed_args.mqtt_host:
-    _mqtt_topics['pub'] = os.path.join(_parsed_args.mqtt_topic, 'status')
-    _mqtt_topics['sub'] = os.path.join(_parsed_args.mqtt_topic, 'command')
-    _mqtt_topics['lwt'] = os.path.join(_parsed_args.mqtt_topic, 'LWT')
-    _mqtt_topics['discovery'] = os.path.join(_parsed_args.mqtt_discovery_prefix, '{}', 'pima_alarm',
-                                             'config')
-    _mqtt_client = mqtt.Client(client_id=_parsed_args.mqtt_client_id, clean_session=True)
-    _mqtt_client.on_connect = mqtt_on_connect
-    _mqtt_client.on_message = mqtt_on_message
-    _mqtt_client.on_disconnect = mqtt_on_disconnect
-    if _parsed_args.mqtt_user:
-      _mqtt_client.username_pw_set(*_parsed_args.mqtt_user.split(':', 1))
-    mqtt_connect()
-    _mqtt_client.loop_start()
-
-  httpd = HTTPServer(('', _parsed_args.port), HTTPRequestHandler)
-  if _parsed_args.ssl_cert:
-    # 1. Crear el contexto SSL moderno y seguro
-    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
-    # 2. Cargar los certificados (reemplaza con tus variables o rutas originales)
-    # Nota: Si tu script usa argumentos de consola, suele verse como: _parsed_args.certfile
-    context.load_cert_chain(certfile=_parsed_args.ssl_cert, keyfile=_parsed_args.ssl_key)
-    # 3. Envolver el socket usando el contexto
-    httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
-
-
-    #httpd.socket = ssl.wrap_socket(httpd.socket,
-    #                               certfile=_parsed_args.ssl_cert,
-    #                               keyfile=_parsed_args.ssl_key,
-    #                               server_side=True)
-  try:
-    httpd.serve_forever()
-  except KeyboardInterrupt:
-    pass
-
-  httpd.server_close()
-  if _mqtt_client:
-    _mqtt_client.loop_stop()
-  del _pima_server
+    raise SystemExit(main())
