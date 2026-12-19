@@ -32,6 +32,30 @@ def test_empty_reads_exhaust_retries(alarm):
     assert alarm._channel.read.call_count == 3
 
 
+def test_serial_session_wait_does_not_extend_tcp_timeout(alarm):
+    alarm._socket = Mock()
+    alarm._channel.read.return_value = b''
+    with pytest.raises(pima.Error, match='timed out'):
+        alarm._read_message(session=True, max_retries=1)
+    assert alarm._channel.read.call_count == 1
+
+
+def test_serial_session_retry_reads_new_length_after_corruption(alarm):
+    invalid = bytearray(frame(alarm, b'\x0d\x05\x00\x00'))
+    invalid[-1] ^= 1
+    valid = frame(alarm, b'\x0d\x05\x00\x02\x00\x00\x00\x00')
+    alarm._channel.read.side_effect = [invalid[:1], invalid[1:], valid[:1], valid[1:]]
+    assert alarm._read_message(session=True) == valid[:-2]
+
+
+def test_silent_port_never_authorizes_login(alarm):
+    alarm._channel.read.return_value = b''
+    with pytest.raises(pima.Error, match='timed out'):
+        alarm.login('0123')
+    assert alarm._channel.read.call_count == 7
+    alarm._channel.write.assert_not_called()
+
+
 def test_fragmented_tcp_frame_is_assembled(alarm):
     raw = frame(alarm, b'\x0d\x05\x00\x00')
     alarm._channel.read.side_effect = [bytes([byte]) for byte in raw]
@@ -47,8 +71,8 @@ def test_frame_has_absolute_deadline(alarm, monkeypatch):
 
 def test_login_never_logs_digits(alarm, monkeypatch, caplog):
     caplog.set_level(logging.DEBUG)
-    monkeypatch.setattr(alarm, '_read_message', lambda: b'')
-    monkeypatch.setattr(alarm, 'get_status', lambda: {'logged in': True})
+    monkeypatch.setattr(alarm, '_read_message', lambda **kwargs: b'')
+    monkeypatch.setattr(alarm, 'get_status', lambda **kwargs: {'logged in': True})
     alarm._channel.write.side_effect = lambda value: len(value)
     alarm.login('1234')
     assert '1234' not in caplog.text
@@ -65,7 +89,7 @@ def test_crc_error_does_not_dump_received_data(alarm, caplog):
 
 
 def test_short_status_is_protocol_error(alarm, monkeypatch):
-    monkeypatch.setattr(alarm, '_read_message', lambda: b'\x06\x0d\x05\x01\x02\x00\x00')
+    monkeypatch.setattr(alarm, '_read_message', lambda **kwargs: b'\x06\x0d\x05\x01\x02\x00\x00')
     monkeypatch.setattr(alarm, '_send_message', Mock())
     with pytest.raises(pima.Error, match='Truncated'):
         alarm.get_status(max_retries=1)
@@ -78,7 +102,7 @@ def test_complete_status_frame_all_models(alarm, monkeypatch, zones):
     data = bytearray(b'\x00\x0d\x05\x01\x02\x00\x00' + bytes(4 * stride + 16 + 6 + 17 + 4 + 1))
     data[7] = 1
     data[-1] = 3
-    monkeypatch.setattr(alarm, '_read_message', lambda: bytes(data))
+    monkeypatch.setattr(alarm, '_read_message', lambda **kwargs: bytes(data))
     monkeypatch.setattr(alarm, '_send_message', Mock())
     status = alarm.get_status(max_retries=1)
     assert status['logged in'] and status['command ack']

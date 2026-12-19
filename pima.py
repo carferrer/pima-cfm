@@ -66,6 +66,7 @@ class Alarm(object):
   """Class wrapping the protocol for PIMA alarm."""
   _ZONES_TO_MODULE_ID = {32: b'\x0d', 96: b'\x0d', 144: b'\x13'}
   _ZONES_TO_ZONE_BYTES = {32: 12, 96: 12, 144: 18}
+  _SESSION_WAIT_SECONDS = 7
 
   class _Message(enum.Enum):
     WRITE = b'\x0f'
@@ -178,27 +179,28 @@ class Alarm(object):
     if not isinstance(code, str) or not re.fullmatch(r'[0-9]{4,6}', code):
       raise Error('Invalid installer code format.')
     data = bytes([int(digit) for digit in code]).ljust(6, b'\xff')
-    self._read_message()
+    self._read_message(session=True)
     self._send_message(self._Message.WRITE, self._Channel.LOGIN, data=data)
-    return self.get_status()
+    return self.get_status(after_login=True)
 
-  def get_status(self, max_retries=3) -> Status:
+  def get_status(self, max_retries=3, *, after_login=False) -> Status:
     """Returns the current alarm status.
 
     Args:
         max_retries: Maximum number of retry attempts for the entire status retrieval
+        after_login: Allow the serial panel time to answer the login request.
 
     Returns:
         Status dictionary containing the alarm state
     """
     for attempt in range(max_retries):
       try:
-        response = self._read_message()
+        response = self._read_message(session=after_login)
         self._send_message(self._Message.STATUS, self._Channel.IDLE)
         data = Status({'logged in': False})
 
         if response and response[3:4] != self._Channel.SYSTEM.value:
-          response = self._read_message()
+          response = self._read_message(session=response[3:4] == self._Channel.IDLE.value)
           self._send_message(self._Message.STATUS, self._Channel.IDLE)
 
         if not response:
@@ -365,12 +367,13 @@ class Alarm(object):
       data.extend(chunk)
     return bytes(data)
 
-  def _read_message(self, max_retries=3, retry_delay=0.5) -> bytes:
+  def _read_message(self, max_retries=3, retry_delay=0.5, *, session=False) -> bytes:
     """Read a message from the channel with retries.
 
     Args:
         max_retries: Maximum number of retry attempts
         retry_delay: Delay in seconds between retries
+        session: Allow a longer gap before a serial handshake frame starts.
 
     Returns:
         The read message as bytes
@@ -379,11 +382,26 @@ class Alarm(object):
         Error: If reading fails after all retries
         GarbageInputError: If only garbage data is received
     """
+    # Idle frames can be over five seconds apart. Wait in one-second serial
+    # reads only for the first byte. Keep the existing frame and TCP deadlines.
+    first = b''
+    if session and self._socket is None:
+      try:
+        for _ in range(self._SESSION_WAIT_SECONDS):
+          first = self._channel.read(1)
+          if first:
+            break
+        else:
+          raise Error('Serial session wait timed out.')
+      except (OSError, serial.SerialException):
+        raise Error('Channel read failed.') from None
+
     last_error = None
     for attempt in range(max_retries):
       try:
         deadline = time.monotonic() + self._io_timeout
-        length = self._read_exact(1, deadline)[0]
+        length = (first or self._read_exact(1, deadline))[0]
+        first = b''
         if length < 4:
           raise Error('Invalid frame length.')
         data = bytes([length]) + self._read_exact(length + 2, deadline)

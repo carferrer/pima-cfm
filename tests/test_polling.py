@@ -86,6 +86,65 @@ def rig(monkeypatch, request):
                            outputs=outputs, frame=frame, advance=advance, reconnect=reconnect)
 
 
+def feed_periodic_serial(rig, packets, interval):
+    """Simulate a serial port with a one-second read timeout and a virtual clock."""
+    pending = iter(packets)
+    buffer = BytesIO()
+    due = 0.0
+
+    def read(size):
+        nonlocal buffer, due
+        data = buffer.read(size)
+        if data:
+            return data
+        wait = max(0, due - pima.time.monotonic())
+        if wait > 1:
+            rig.advance(1)
+            return b''
+        packet = next(pending, None)
+        if packet is None:
+            rig.advance(1)
+            return b''
+        rig.advance(wait)
+        due += interval
+        buffer = BytesIO(packet)
+        return buffer.read(size)
+
+    rig.bridge._alarm._channel.read.side_effect = read
+
+
+@pytest.mark.parametrize('rig', [96], indirect=True)
+@pytest.mark.parametrize('interval', [5.005, 5.379, 5.765, 6.8])
+def test_serial_login_across_slow_idle_frames(rig, interval):
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    idle = rig.frame(5, 0, bytes(2))
+    assert len(idle) == 11
+    feed_periodic_serial(rig, [idle, idle, idle, rig.system()], interval)
+    rig.bridge._poll()
+    assert rig.values('send') == [b'\x05\x00', b'\x05\x00', b'\x0f\x04', b'\x05\x00']
+    assert rig.values('lab/LWT') == ['online']
+    assert len(rig.values('lab/last_success')) == 1
+    assert rig.bridge.is_available()
+
+
+@pytest.mark.parametrize('count', [1, 2])
+def test_missing_serial_handshake_stays_offline(rig, count):
+    server._settings.login = '0123'
+    feed_periodic_serial(rig, [rig.frame(5, 0, bytes(2))] * count, 5.3)
+    alarm = rig.bridge._alarm
+    with pytest.raises(pima.Error, match='timed out'):
+        if count == 1:
+            alarm.get_status(max_retries=1)
+        else:
+            assert not alarm.get_status()['logged in']
+            alarm.login(server._settings.login)
+    assert pima.time.monotonic() == pytest.approx((count - 1) * 5.3 + 7)
+    assert rig.values('send') == [b'\x05\x00'] * count
+    assert not rig.values('lab/last_success')
+    assert not rig.bridge.is_available()
+
+
 @pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
 @pytest.mark.parametrize('kind', [5, 15])
 def test_interleaved_open_and_close_before_outputs(rig, kind):

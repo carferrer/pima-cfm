@@ -1,3 +1,11 @@
+# Versión 2026.12.19 (2026-12-19)
+
+El complemento espera hasta siete segundos al inicio de cada trama de
+identificación por puerto serie. Esto permite recuperar la sesión cuando
+la central envía tramas de reposo espaciadas más de cinco segundos.
+Se mantienen el límite de disponibilidad de 15 segundos, la validación de
+tramas y los identificadores MQTT existentes.
+
 # Versión 2026.09.02 (2026-09-05)
 
 **Full Changelog**: https://github.com/carferrer/pima-cfm/compare/2026.09.01...2026.09.02
