@@ -163,6 +163,99 @@ def test_interleaved_open_and_close_before_outputs(rig, kind):
     assert r.bridge.get_status()['open zones'] == set()
 
 
+@pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
+@pytest.mark.parametrize('interval', [5.4, 6.8])
+def test_renew_active_serial_session_on_first_idle(rig, interval):
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    idle = rig.frame(5, 0, bytes(2))
+    feed_periodic_serial(rig, [rig.system(), idle, rig.system(opened=1)], interval)
+    rig.bridge._poll()
+    rig.advance(1)
+    rig.bridge._poll()
+    assert rig.values('send') == [b'\x05\x00', b'\x0f\x04', b'\x05\x00']
+    assert rig.values('lab/LWT') == ['online']
+    assert len(rig.values('lab/last_success')) == 2
+    assert rig.bridge.get_status()['open zones'] == {1}
+    assert pima.time.monotonic() == pytest.approx(interval * 2)
+    assert pima.time.monotonic() < server.STATUS_TTL
+
+
+def test_lost_renewal_never_replays_login_or_refreshes_timestamp(rig):
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    feed_periodic_serial(rig, [rig.system(), rig.frame(5, 0, bytes(2))], 5.3)
+    rig.bridge._poll()
+    with pytest.raises(pima.Error, match='timed out'):
+        rig.bridge._poll()
+    assert rig.values('send') == [b'\x05\x00', b'\x0f\x04']
+    assert len(rig.values('lab/last_success')) == 1
+    rig.advance(server.STATUS_TTL)
+    rig.bridge.check_availability()
+    assert rig.values('lab/LWT')[-1] == 'offline'
+
+
+@pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
+@pytest.mark.parametrize('damage', ['prefix', 'crc', 'cut', 'length', 'idle_crc', 'module'])
+def test_resynchronize_without_publishing_damaged_sample(rig, damage):
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    bad = bytearray(rig.system(opened=1))
+    if damage == 'prefix':
+        bad = b'\x00\x01\x02\x03\xff\x0d'
+    elif damage == 'crc':
+        bad[-1] ^= 1
+    elif damage == 'cut':
+        bad = bad[:19]
+    elif damage == 'length':
+        bad[0] = 250
+    elif damage == 'idle_crc':
+        bad = bytearray(rig.frame(5, 0, bytes(2)))
+        bad[-1] ^= 1
+    else:
+        bad[1] ^= 1
+        bad[-2:] = rig.bridge._alarm._crc(bytes(bad[:-2])).to_bytes(2, 'big')
+    feed_periodic_serial(rig, [rig.system(), bad, rig.system(opened=2)], 5.3)
+    rig.bridge._poll()
+    rig.advance(1)
+    rig.bridge._poll()
+    assert rig.values('send') == [b'\x05\x00'] * 2
+    assert [z['open zones'] for z in rig.values('lab/zones')] == [[], [2]]
+    assert rig.values('lab/LWT') == ['online']
+    assert len(rig.values('lab/last_success')) == 2
+    assert pima.time.monotonic() == pytest.approx(10.6)
+
+
+def test_overlapping_length_cannot_consume_next_header(rig):
+    server._settings.poll_outputs = False
+    rig.feed(b'\x00\xfc\x0d\x05\x01', rig.system(opened=4), rig.system(opened=8))
+    rig.bridge._poll()
+    rig.bridge._poll()
+    assert [z['open zones'] for z in rig.values('lab/zones')] == [[3], [4]]
+
+
+def test_idle_bytes_inside_valid_system_do_not_trigger_login(rig):
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    status = bytearray(rig.system())
+    status[7:18] = rig.frame(5, 0, bytes(2))
+    status[-2:] = rig.bridge._alarm._crc(bytes(status[:-2])).to_bytes(2, 'big')
+    rig.feed(rig.system(), status)
+    rig.bridge._poll()
+    rig.bridge._poll()
+    assert rig.values('send') == [b'\x05\x00'] * 2
+    assert len(rig.values('lab/last_success')) == 2
+
+
+def test_serial_noise_has_bounded_cost_and_never_authenticates(rig):
+    rig.feed(b'\x00' * 1100, rig.system())
+    with pytest.raises(pima.Error):
+        rig.bridge._poll()
+    assert rig.bridge._alarm._channel.read.call_count <= 1024
+    assert not rig.values('send')
+    assert not rig.bridge.is_available()
+
+
 def test_brief_open_only_in_intermediate_frame(rig):
     r = rig
     r.feed(r.system(), r.system(opened=1), r.outputs(), r.system(), r.outputs())
@@ -325,6 +418,20 @@ def test_unverified_discovery_never_clears_duplicate(rig, discovery_broker, prob
 def panel_config(r):
     server.mqtt_publish_discovery()
     return r.values(CANONICAL)[-1]
+
+
+@pytest.mark.parametrize('mask', range(8))
+def test_visible_modes_do_not_change_permissions_or_panel_identity(rig, mask):
+    features = ['arm_home', 'arm_night', 'arm_away']
+    for i, feature in enumerate(features):
+        setattr(server._settings, 'show_' + feature, bool(mask & (1 << i)))
+    panel = panel_config(rig)
+    assert panel['supported_features'] == [f for i, f in enumerate(features) if mask & (1 << i)]
+    assert panel['unique_id'] == 'pima_alarm'
+    assert panel['device']['sw_version'] == server.VERSION
+    assert json.loads(panel['payload_disarm'])['mode'] == 'disarm'
+    assert not server._settings.allow_remote_disarm
+    assert render_panel(panel, {'partitions': {'1': 'home2'}, 'outputs': []}) == 'armed_night'
 
 
 def render_panel(config, payload):

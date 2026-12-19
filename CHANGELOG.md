@@ -1,3 +1,10 @@
+# Versión 2026.12.20 (2026-12-19)
+
+- Renueva una sesión serie activa al recibir la primera trama de reposo válida.
+- Recupera la sincronización tras tramas dañadas sin alargar la vigencia del estado.
+- Permite seleccionar los modos de armado que anuncia el panel MQTT.
+- Muestra la versión del complemento en la ficha del dispositivo MQTT.
+
 # Versión 2026.12.19 (2026-12-19)
 
 El complemento espera hasta siete segundos al inicio de cada trama de

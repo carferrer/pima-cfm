@@ -11,6 +11,21 @@ The installer login code is required by the PIMA protocol. Store it only in
 the private add-on options, never in the repository or a command line.
 It is separate from the optional remote command code and HTTP authorization token.
 
+## Home Assistant panel
+
+The optional switches `show_arm_home`, `show_arm_night` and `show_arm_away`
+default to true. They select which arm actions the MQTT panel advertises to
+Home Assistant. Disarm is a built-in action and remains subject to
+`allow_remote_disarm` and the configured authentication policy. Hiding an action
+does not restrict direct MQTT commands or filter reported states.
+Home Assistant controls translated labels and their order. Some releases
+keep earlier actions until the MQTT integration is reloaded. Plan a
+maintenance window for that step, as it affects all MQTT devices.
+
+The MQTT device shows the bridge software version. The separate Supervisor
+device record may retain an older version until the Supervisor integration
+reloads. Check the installed version on the app's update entity.
+
 ## Configuration
 
 For serial installations upgrading from 2026.09.02 on an isolated network,

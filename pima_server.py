@@ -42,6 +42,7 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
+VERSION = '2026.12.20'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
@@ -284,7 +285,7 @@ class AlarmServer(threading.Thread):
         if self._alarm is None:
             self._alarm = pima.Alarm(_settings.zones, _settings.serialport or None,
                                      _settings.pima_host or None, _settings.pima_port)
-        status = self._alarm.get_status()
+        status = self._alarm.get_status(poll_login=_settings.login if self.is_available() else '')
         for _ in range(3):
             if status.get('logged in'):
                 break
@@ -624,6 +625,7 @@ def mqtt_publish_discovery() -> None:
         'manufacturer': f'PIMA',
         'model': f'Hunter Pro 8{_settings.zones}',
         'name': 'PIMA Alarm',
+        'sw_version': VERSION,
     }
     _mqtt_client.publish(
         _mqtt_topics['discovery'].format('sensor/pima_alarm_last_success'),
@@ -652,7 +654,13 @@ def mqtt_publish_discovery() -> None:
             bool(_settings.command_code),
         'code_disarm_required':
             bool(_settings.command_code),
-        'supported_features': ['arm_home', 'arm_away', 'arm_night'],
+        'supported_features': [
+            mode for mode, visible in (
+                ('arm_home', _settings.show_arm_home),
+                ('arm_night', _settings.show_arm_night),
+                ('arm_away', _settings.show_arm_away),
+            ) if visible
+        ],
         'value_template': panel_template(_settings),
         'payload_disarm':
             '{"command": "arm", "mode": "disarm"}',
