@@ -1,4 +1,7 @@
 configuration:
+  session_keepalive_interval:
+    name: Mantenimiento de sesión serie (experimental)
+    description: Con la consulta habitual de salidas desactivada, realiza una lectura puntual de salidas sin usar sus valores. 0 lo desactiva. Admite de 60 a 3600 segundos. Para la prueba, 480 segundos.
   show_arm_home:
     name: Mostrar En casa
     description: Muestra el botón de armado parcial de PIMA (HOME1).

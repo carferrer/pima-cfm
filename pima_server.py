@@ -42,7 +42,7 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
-VERSION = '2026.12.20.01'
+VERSION = '2026.12.20.02'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
@@ -177,6 +177,8 @@ class AlarmServer(threading.Thread):
         self._alarm = None
         self._alarm_lock = threading.Lock()
         self._status_lock = threading.Lock()
+        self._waiting_commands = 0
+        self._probe_anchor = None
         self._status = None
         self._last_success = 0
         self._zones = None
@@ -188,6 +190,7 @@ class AlarmServer(threading.Thread):
         self._halt.set()
 
     def _disconnect(self):
+        self._probe_anchor = None
         if self._alarm is not None:
             self._alarm._close()
             self._alarm = None
@@ -295,6 +298,32 @@ class AlarmServer(threading.Thread):
         if not status.get('logged in'):
             raise pima.Error('Alarm login failed.')
         self._process_status(status)
+        self._maybe_probe_session()
+
+    def _maybe_probe_session(self):
+        # Called only by the poller under _alarm_lock, after publishing SYSTEM.
+        interval = _settings.session_keepalive_interval
+        if not interval or _settings.poll_outputs or _settings.pima_host:
+            return
+        now = time.monotonic()
+        if self._probe_anchor is None:
+            self._probe_anchor = now
+        if self._alarm.last_login_at is not None:
+            self._probe_anchor = max(self._probe_anchor, self._alarm.last_login_at)
+        if now - self._probe_anchor < interval or self._halt.is_set() or _stop.is_set():
+            return
+        # Include MQTT work already dequeued by the worker and direct HTTP callers.
+        with _commands.all_tasks_done:
+            if _commands.unfinished_tasks:
+                return
+        with self._status_lock:
+            if self._waiting_commands or not self._fresh():
+                return
+        # Even a lost reply uses up this interval. Never retry a probe on SYSTEM.
+        self._probe_anchor = now
+        sample = self._alarm.probe_serial_session(_settings.login)
+        if sample is not None:
+            self._process_status(sample)
 
     def run(self):
         delay = 1
@@ -325,14 +354,21 @@ class AlarmServer(threading.Thread):
                     and self._alarm is not None and self.is_available()
                     and time.monotonic() < deadline)
 
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not self._alarm_lock.acquire(timeout=remaining):
-            raise pima.CommandCancelled('Expired waiting for the alarm.')
+        with self._status_lock:
+            self._waiting_commands += 1
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._alarm_lock.acquire(timeout=remaining):
+                raise pima.CommandCancelled('Expired waiting for the alarm.')
+        finally:
+            with self._status_lock:
+                self._waiting_commands -= 1
         try:
             if not can_send():
                 raise pima.CommandCancelled('Command no longer valid.')
             status = self._alarm.arm(mode, parts, can_send=can_send)
             self._process_status(status)
+            self._probe_anchor = time.monotonic()
             return self.get_status()
         except pima.CommandCancelled:
             # No physical command was sent. Keep a healthy session intact.

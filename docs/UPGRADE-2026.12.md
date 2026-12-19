@@ -168,8 +168,9 @@ trigger_from_outputs: false
   the automation's decision. A physical alarm alone will no longer generate
   `triggered` in external mode, even if the automation is offline. Verify both
   muted and unmuted behavior and independent protection before relying on it.
-- Only consider `poll_outputs: false` after validation. It skips output requests
-  entirely, including after commands. This also selects external alerts even if
+- Only consider `poll_outputs: false` after validation. It skips regular output
+  requests, including after commands. Leave `session_keepalive_interval: 0`
+  to avoid experimental serial probes. Disabling regular polling selects external alerts even if
   `trigger_from_outputs` was left at its default. Restore both options to
   `true` for automatic siren-based detection.
 

@@ -1,3 +1,10 @@
+# Versión 2026.12.20.02 (experimental)
+
+- Añade `session_keepalive_interval`, desactivado por defecto. Permite
+  probar una lectura puntual de salidas para mantener la sesión serie.
+- Descarta los valores de esa consulta, conserva la renovación habitual
+  y mantiene la detección de disparos y la disponibilidad existentes.
+
 # Versión 2026.12.20.01
 
 - Añade opciones de visualización para Vacaciones, Armado con exclusión

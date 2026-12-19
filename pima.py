@@ -142,6 +142,7 @@ class Alarm(object):
     self._channel = None
     self._socket = None
     self._io_timeout = 2.0
+    self.last_login_at = None
     if zones not in self._ZONES_TO_MODULE_ID:
       raise Error('Unsupported zone count.')
     if serialport is not None:
@@ -182,15 +183,24 @@ class Alarm(object):
     if not idle_received:
       self._read_message(session=True)
     self._send_message(self._Message.WRITE, self._Channel.LOGIN, data=data)
-    return self.get_status(after_login=True)
+    status = self.get_status(after_login=True)
+    if status.get('logged in'):
+      self.last_login_at = time.monotonic()
+    return status
 
-  def _read_serial_status(self) -> bytes:
+  def _is_idle(self, response: bytes) -> bool:
+    return (len(response) == 9
+            and response[2:3] == self._Message.STATUS.value
+            and response[3:4] == self._Channel.IDLE.value)
+
+  def _read_serial_status(self, *, probe=False) -> bytes:
     """Find a complete frame without losing the next header after a bad length."""
     start = time.monotonic()
     deadline = start + self._SESSION_WAIT_SECONDS
     # A damaged frame can arrive near the end of the normal wait. Allow one
     # more panel interval, bounded independently of the 15 s freshness check.
-    limit = start + 12
+    limit = start + (self._io_timeout if probe else 12)
+    deadline = min(deadline, limit)
     window = bytearray()
     stamps = []
     system_length = 4 * self._ZONES_TO_ZONE_BYTES[self._zones] + 50
@@ -206,6 +216,8 @@ class Alarm(object):
       if now > deadline:
         break
       if not chunk:
+        if probe:
+          break
         continue
       window.extend(chunk)
       stamps.append(now)
@@ -230,6 +242,8 @@ class Alarm(object):
           logging.debug('Serial stream resynchronized after %d bytes.', offset)
         logging.debug('Received frame (%d bytes).', len(data) + 2)
         return data
+    if probe:
+      return b''
     raise Error('Serial status wait timed out or exceeded byte limit.')
 
   def get_status(self, max_retries=3, *, after_login=False, poll_login=None) -> Status:
@@ -248,9 +262,7 @@ class Alarm(object):
     for attempt in range(max_retries):
       if serial_poll:
         response = self._read_serial_status()
-        if (poll_login and len(response) == 9
-            and response[2:3] == self._Message.STATUS.value
-            and response[3:4] == self._Channel.IDLE.value):
+        if poll_login and self._is_idle(response):
           # This frame is already the opportunity to send LOGIN. Do not ACK
           # it first, wait for two more IDLEs or repeat LOGIN on a lost reply.
           return self.login(poll_login, idle_received=True)
@@ -407,6 +419,9 @@ class Alarm(object):
     else:
       raise Error('Missing output response.')
 
+    return self._decode_outputs(response)
+
+  def _decode_outputs(self, response: bytes) -> Outputs:
     # Hunter-Pro also replies to READ with WRITE (0x0f) on the output channel.
     if (len(response) < 8 or response[3:4] != self._Channel.OUTPUTS.value
         or response[2:3] not in (self._Message.STATUS.value, self._Message.WRITE.value)):
@@ -414,6 +429,32 @@ class Alarm(object):
     if response[4:7] != b'\x02\x00\x00':
       raise Error('Invalid output address.')
     return Outputs(self._parse_bytes(response[7:], one_based=False))
+
+  def probe_serial_session(self, login: str) -> typing.Optional[Status]:
+    """Try one read-only request. Only an authenticated SYSTEM can refresh state."""
+    if self._socket is not None:
+      raise Error('Session probe requires a serial connection.')
+    logging.debug('Serial session probe: requesting OUTPUTS once.')
+    self._send_message(self._Message.READ, self._Channel.OUTPUTS, address=b'\x00\x00')
+    # Keep the serial resynchronizer. A bad length must not consume the next
+    # SYSTEM. A missing reply is optional, a disconnected adapter is not.
+    response = self._read_serial_status(probe=True)
+    if not response:
+      logging.warning('Serial session probe: no valid reply. Resuming normal polling.')
+      return None
+    if self._is_idle(response):
+      logging.debug('Serial session probe: IDLE, renewing session.')
+      return self.login(login, idle_received=True)
+    if response[3:4] == self._Channel.SYSTEM.value:
+      self._send_message(self._Message.STATUS, self._Channel.IDLE)
+      return self._decode_system(response)
+    try:
+      self._decode_outputs(response)
+    except Error:
+      logging.warning('Serial session probe: unexpected reply.')
+    else:
+      logging.debug('Serial session probe: OUTPUTS received, values discarded.')
+    return None
 
   def get_parameters(self) -> Status:
     raise NotImplementedError("No support yet for parameters.")
