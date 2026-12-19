@@ -42,7 +42,7 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
-VERSION = '2026.12.20'
+VERSION = '2026.12.20.01'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
@@ -494,6 +494,9 @@ def mqtt_on_message(client, userdata, message):
         return
     try:
         query = parse_command(message.payload)
+        if query.get('command') == 'panel_request':
+            logging.warning('Display-only panel action has no PIMA command. No action taken.')
+            return
         if query.get('command') == 'status':
             validate_command(query)
             return  # Poller owns status; requests cannot overwrite retained state.
@@ -671,6 +674,19 @@ def mqtt_publish_discovery() -> None:
         'payload_arm_away':
             '{"command": "arm", "mode": "full_arm"}'
     }
+    # HA also offers actions without a corresponding PIMA Arm value.
+    # Reserve distinct non-arm payloads. Nothing here changes panel state.
+    for feature, visible in (
+        ('arm_vacation', _settings.show_arm_vacation),
+        ('arm_custom_bypass', _settings.show_arm_custom_bypass),
+        ('trigger', _settings.show_trigger),
+    ):
+      if visible:
+        alarm_config['supported_features'].append(feature)
+        alarm_config['payload_' + feature] = json.dumps(
+            {'command': 'panel_request', 'action': feature})
+    if _settings.show_trigger:
+      alarm_config['code_trigger_required'] = bool(_settings.command_code)
     if _settings.command_code:
       # REMOTE_CODE asks HA to forward the code; the secret is never published.
       alarm_config['code'] = 'REMOTE_CODE'
@@ -679,7 +695,9 @@ def mqtt_publish_discovery() -> None:
       alarm_config['payload_arm_night'] = 'home2'
       alarm_config['payload_arm_away'] = 'full_arm'
       alarm_config['command_template'] = (
-          '{{ {"command": "arm", "mode": action, "code": code} | tojson }}')
+          '{% if action in ["home1", "home2", "full_arm", "disarm"] %}'
+          '{{ {"command": "arm", "mode": action, "code": code} | tojson }}'
+          '{% else %}{{ action }}{% endif %}')
     alarm_config['retain'] = False
     alarm_config['qos'] = 0
     canonical = _mqtt_topics['discovery'].format('alarm_control_panel')

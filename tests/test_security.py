@@ -107,6 +107,54 @@ def test_malformed_mqtt_does_not_escape_or_overwrite_status(payload, caplog):
     assert server._commands.empty()
 
 
+@pytest.mark.parametrize('code', ['', '654321'])
+@pytest.mark.parametrize('action', ['arm_vacation', 'arm_custom_bypass', 'trigger'])
+def test_preview_is_not_a_physical_command_or_status_change(action, code, caplog):
+    server._settings.command_code = code
+    server._settings.allow_remote_disarm = True
+    server._settings.mqtt_discovery_max_zone = 0
+    server._settings.poll_outputs = False
+    server._settings.trigger_from_outputs = False
+    setattr(server._settings, 'show_' + action, True)
+    client = server._mqtt_client = Mock()
+    server.mqtt_publish_discovery()
+    panel = json.loads(client.publish.call_args.kwargs['payload'])
+    assert panel['supported_features'] == ['arm_home', 'arm_night', 'arm_away', action]
+    assert panel['retain'] is False
+    if action == 'trigger':
+        assert panel['code_trigger_required'] is bool(code)
+    payload = panel['payload_' + action]
+    if code:
+        payload = jinja2.Template(panel['command_template']).render(action=payload, code=code)
+        assert code not in payload
+    request = json.loads(payload)
+    assert request == {'command': 'panel_request', 'action': action}
+    client.reset_mock()
+    server.mqtt_on_message(None, None, message(payload.encode()))
+    assert 'No action taken' in caplog.text
+    if code:
+        assert code not in caplog.text
+    with pytest.raises(server.CommandError):
+        server.RunJsonCommand(request)
+    with pytest.raises(server.CommandError):
+        server.validate_command({'command': 'arm', 'mode': action, 'code': code}, from_mqtt=True)
+    assert server._commands.empty()
+    server._pima_server.arm.assert_not_called()
+    client.publish.assert_not_called()
+    state = jinja2.Template(panel['value_template']).render(value='triggered')
+    assert state == 'triggered'
+
+
+def test_default_panel_features_preserve_existing_installations():
+    server._settings.mqtt_discovery_max_zone = 0
+    server._mqtt_client = Mock()
+    server.mqtt_publish_discovery()
+    panel = json.loads(server._mqtt_client.publish.call_args.kwargs['payload'])
+    assert panel['supported_features'] == ['arm_home', 'arm_night', 'arm_away']
+    for name in ('payload_arm_vacation', 'payload_arm_custom_bypass', 'payload_trigger'):
+        assert name not in panel
+
+
 def test_valid_command_is_queued_without_blocking_mqtt():
     server.mqtt_on_message(None, None, message(b'{"command":"arm","mode":"full_arm"}'))
     _, mode, parts = server._commands.get_nowait()
@@ -119,10 +167,12 @@ def test_valid_command_is_queued_without_blocking_mqtt():
     ('arm_home', pima.Arm.HOME1), ('arm_night', pima.Arm.HOME2),
     ('arm_away', pima.Arm.FULL_ARM), ('disarm', pima.Arm.DISARM),
 ])
-def test_mqtt_discovery_commands_round_trip(action, mode, code):
+@pytest.mark.parametrize('extra_buttons', [False, True])
+def test_mqtt_discovery_commands_round_trip(action, mode, code, extra_buttons):
     options = dict(login='1234', mqtt_user='test', mqtt_pass='fake', mqtt_port=1883,
                    mqtt_tls=False, allow_insecure_mqtt=True, allow_remote_disarm=True,
-                   mqtt_discovery_max_zone=0)
+                   mqtt_discovery_max_zone=0, show_arm_vacation=extra_buttons,
+                   show_arm_custom_bypass=extra_buttons, show_trigger=extra_buttons)
     if code:
         options['command_code'] = code
     server._settings = Settings.from_dict(options)

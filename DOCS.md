@@ -22,6 +22,25 @@ Home Assistant controls translated labels and their order. Some releases
 keep earlier actions until the MQTT integration is reloaded. Plan a
 maintenance window for that step, as it affects all MQTT devices.
 
+The panel defaults to these six visibility settings:
+
+```yaml
+show_arm_home: true
+show_arm_night: true
+show_arm_away: true
+show_arm_vacation: false
+show_arm_custom_bypass: false
+show_trigger: false
+```
+
+**Leave the last three off for normal use.** They are for previewing future
+buttons. The bridge has no matching physical commands. Pressing one sends a
+non-retained `panel_request` to the command topic without a code. The bridge
+logs a warning and takes no action. It never arms the panel, bypasses a zone,
+activates a siren or reports a new state for these requests. A request is not
+proof that the alarm is armed. `show_trigger` controls the button only.
+It does not change `triggered` detection or notifications.
+
 The MQTT device shows the bridge software version. The separate Supervisor
 device record may retain an older version until the Supervisor integration
 reloads. Check the installed version on the app's update entity.

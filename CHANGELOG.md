@@ -1,3 +1,10 @@
+# Versión 2026.12.20.01
+
+- Añade opciones de visualización para Vacaciones, Armado con exclusión
+  personalizada y Disparar. Las tres quedan desactivadas por defecto y
+  carecen de orden física asociada en este complemento.
+- Conserva En casa, Noche y Ausente y la política de desarmado existente.
+
 # Versión 2026.12.20 (2026-12-19)
 
 - Renueva una sesión serie activa al recibir la primera trama de reposo válida.

@@ -15,6 +15,9 @@ class Settings:
     show_arm_home: bool = True
     show_arm_night: bool = True
     show_arm_away: bool = True
+    show_arm_vacation: bool = False
+    show_arm_custom_bypass: bool = False
+    show_trigger: bool = False
     serialport: str = ''
     pima_host: str = ''
     pima_port: int = 10001

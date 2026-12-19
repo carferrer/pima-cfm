@@ -420,9 +420,9 @@ def panel_config(r):
     return r.values(CANONICAL)[-1]
 
 
-@pytest.mark.parametrize('mask', range(8))
+@pytest.mark.parametrize('mask', range(64))
 def test_visible_modes_do_not_change_permissions_or_panel_identity(rig, mask):
-    features = ['arm_home', 'arm_night', 'arm_away']
+    features = ['arm_home', 'arm_night', 'arm_away', 'arm_vacation', 'arm_custom_bypass', 'trigger']
     for i, feature in enumerate(features):
         setattr(server._settings, 'show_' + feature, bool(mask & (1 << i)))
     panel = panel_config(rig)
@@ -430,6 +430,8 @@ def test_visible_modes_do_not_change_permissions_or_panel_identity(rig, mask):
     assert panel['unique_id'] == 'pima_alarm'
     assert panel['device']['sw_version'] == server.VERSION
     assert json.loads(panel['payload_disarm'])['mode'] == 'disarm'
+    for action in features[3:]:
+        assert ('payload_' + action in panel) == (action in panel['supported_features'])
     assert not server._settings.allow_remote_disarm
     assert render_panel(panel, {'partitions': {'1': 'home2'}, 'outputs': []}) == 'armed_night'
 
