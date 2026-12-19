@@ -1,3 +1,15 @@
+# Versión 2026.12.20.03
+
+- Cambia el mantenimiento experimental de la sesión serie. Cuando vence el
+  intervalo, la petición de lectura de salidas sustituye a la confirmación
+  de una trama de estado válida y autenticada. Se descartan los valores de
+  las salidas y se siguen procesando los estados intermedios.
+- Conserva la prioridad de las órdenes pendientes y la renovación habitual.
+  No requiere cambios de configuración. El valor predeterminado de
+  `session_keepalive_interval` sigue siendo `0`.
+- Añade pruebas de la secuencia de tramas y de fallos de comunicación.
+  Queda pendiente comprobar en una central real si se prolonga la sesión.
+
 # Versión 2026.12.20.02 (experimental)
 
 - Añade `session_keepalive_interval`, desactivado por defecto. Permite

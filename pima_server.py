@@ -42,7 +42,7 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
-VERSION = '2026.12.20.02'
+VERSION = '2026.12.20.03'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
@@ -288,7 +288,19 @@ class AlarmServer(threading.Thread):
         if self._alarm is None:
             self._alarm = pima.Alarm(_settings.zones, _settings.serialport or None,
                                      _settings.pima_host or None, _settings.pima_port)
-        status = self._alarm.get_status(poll_login=_settings.login if self.is_available() else '')
+        probe = False
+
+        def claim_probe():
+            nonlocal probe
+            probe = self._claim_probe()
+            return probe
+
+        login = _settings.login if self.is_available() else ''
+        if (_settings.session_keepalive_interval and not _settings.poll_outputs
+                and not _settings.pima_host):
+            status = self._alarm.get_status(poll_login=login, claim_probe=claim_probe)
+        else:
+            status = self._alarm.get_status(poll_login=login)
         for _ in range(3):
             if status.get('logged in'):
                 break
@@ -298,32 +310,33 @@ class AlarmServer(threading.Thread):
         if not status.get('logged in'):
             raise pima.Error('Alarm login failed.')
         self._process_status(status)
-        self._maybe_probe_session()
-
-    def _maybe_probe_session(self):
-        # Called only by the poller under _alarm_lock, after publishing SYSTEM.
-        interval = _settings.session_keepalive_interval
-        if not interval or _settings.poll_outputs or _settings.pima_host:
-            return
-        now = time.monotonic()
         if self._probe_anchor is None:
-            self._probe_anchor = now
+            self._probe_anchor = time.monotonic()
+        if probe:
+            sample = self._alarm.read_probe_reply(_settings.login)
+            if sample is not None:
+                self._process_status(sample)
+
+    def _claim_probe(self):
+        # Called under _alarm_lock at the actual reply slot, after validating SYSTEM.
+        interval = _settings.session_keepalive_interval
+        if self._probe_anchor is None:
+            return False
+        now = time.monotonic()
         if self._alarm.last_login_at is not None:
             self._probe_anchor = max(self._probe_anchor, self._alarm.last_login_at)
         if now - self._probe_anchor < interval or self._halt.is_set() or _stop.is_set():
-            return
+            return False
         # Include MQTT work already dequeued by the worker and direct HTTP callers.
         with _commands.all_tasks_done:
             if _commands.unfinished_tasks:
-                return
+                return False
         with self._status_lock:
             if self._waiting_commands or not self._fresh():
-                return
+                return False
         # Even a lost reply uses up this interval. Never retry a probe on SYSTEM.
         self._probe_anchor = now
-        sample = self._alarm.probe_serial_session(_settings.login)
-        if sample is not None:
-            self._process_status(sample)
+        return True
 
     def run(self):
         delay = 1

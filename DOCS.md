@@ -158,8 +158,10 @@ trigger_from_outputs: false
 session_keepalive_interval: 480
 ```
 
-After eight minutes the next authenticated SYSTEM poll may issue one
-READ OUTPUTS. The timer restarts after login, reconnection, a confirmed
+With this example, after eight minutes the next eligible authenticated
+SYSTEM frame receives a single READ OUTPUTS in place of its usual IDLE
+acknowledgement. A valid OUTPUTS reply receives its own acknowledgement.
+The timer restarts after login, reconnection, a confirmed
 arm/disarm response or an attempted probe. Pending commands take priority.
 An exchange already in progress can delay a new command. Its five-second
 dispatch deadline still applies. TCP connections and regular output polling
@@ -173,7 +175,8 @@ A missing reply is not retried. Serial I/O errors still cause a disconnect.
 An OUTPUTS reply alone does not establish that the panel extends its session.
 Compare login frequency, gaps between SYSTEM samples and availability over
 equal periods with the same panel interval. At DEBUG level look for
-`Serial session probe`. Set the interval back to `0` to stop the experiment.
+`Serial session probe`. The log distinguishes an OUTPUTS reply from an
+interleaved SYSTEM frame. Set the interval back to `0` to stop the experiment.
 
 ### Diagnostic timestamp
 

@@ -509,8 +509,11 @@ def test_serial_probe_does_not_invent_status_or_trigger(rig, trigger):
     r.events.clear()
     r.feed(r.system(opened=1), r.outputs(3))
     r.bridge._poll()
-    assert r.values('send') == [b'\x05\x00', b'\x0e\x03']
-    assert len(r.bridge._alarm._channel.write.call_args.args[0]) == 9
+    assert r.values('send') == [b'\x0e\x03', b'\x05\x00']
+    writes = r.bridge._alarm._channel.write.call_args_list[-2:]
+    assert [len(call.args[0]) for call in writes] == [9, 7]
+    assert writes[0].args[0][2:7] == b'\x0e\x03\x02\x00\x00'
+    assert [t for topic, _, t in r.events if topic == 'lab/last_success'] == [480]
     assert len(r.values('lab/last_success')) == 1
     status, = r.values('lab/status')
     assert status['outputs'] is None and r.bridge.get_status()['outputs'] is None
@@ -526,6 +529,7 @@ def test_serial_probe_does_not_invent_status_or_trigger(rig, trigger):
 def test_two_second_stream_with_two_probes(rig):
     r = rig
     server._settings.poll_outputs = False
+    server._settings.login = '0123'
     server._settings.session_keepalive_interval = 480
     for second in range(0, 964, 2):
         assert pima.time.monotonic() <= second
@@ -541,16 +545,103 @@ def test_two_second_stream_with_two_probes(rig):
 @pytest.mark.parametrize('case', ['default', 'tcp', 'regular'])
 def test_no_extra_probe_on_other_paths(rig, case):
     r = rig
+    server._settings.login = '0123'
     server._settings.poll_outputs = case == 'regular'
     if case != 'default':
         server._settings.session_keepalive_interval = 480
     if case == 'tcp':
         server._settings.pima_host = 'simulated.invalid'
-    for _ in range(2):
+    for when in (0, 479, 482):
+        r.advance(when - pima.time.monotonic())
         r.feed(r.system(), r.outputs())
         r.bridge._poll()
-        r.advance(500)
-    assert r.values('send').count(b'\x0e\x03') == (2 if case == 'regular' else 0)
+    assert r.values('send').count(b'\x0e\x03') == (3 if case == 'regular' else 0)
+
+
+@pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
+@pytest.mark.parametrize('kind', [5, 15])
+def test_single_response_per_frame_when_probe_due(rig, kind):
+    """Reject a second write before the next simulated panel frame."""
+    start_probe(rig)
+    rig.events.clear()
+    port = rig.bridge._alarm._channel
+    expected = iter([b'\x0e\x03', b'\x05\x00', b'\x05\x00'])
+    data = BytesIO(rig.system(opened=1))
+    replies = iter([rig.outputs(3, kind), rig.system(), b''])
+    write = port.write.side_effect
+
+    def respond(packet):
+        nonlocal data
+        assert data.read() == b''
+        assert packet[2:4] == next(expected)
+        assert int.from_bytes(packet[-2:], 'big') == rig.bridge._alarm._crc(packet[:-2])
+        data = BytesIO(next(replies))
+        return write(packet)
+
+    port.read.side_effect = lambda size: data.read(size)
+    port.write.side_effect = respond
+    rig.bridge._poll()
+    assert rig.bridge.get_status()['open zones'] == {1}
+    rig.bridge._poll()
+    assert rig.bridge.get_status()['open zones'] == set()
+    assert rig.values('send') == [b'\x0e\x03', b'\x05\x00', b'\x05\x00']
+    assert len(rig.values('lab/last_success')) == 2
+
+
+def test_probe_write_failure_never_replays_or_publishes_success(rig):
+    start_probe(rig)
+    rig.events.clear()
+    port = rig.bridge._alarm._channel
+    port.write.reset_mock()
+    port.write.side_effect = OSError('simulated adapter failure')
+    rig.feed(rig.system(), rig.system())
+    with pytest.raises(pima.Error, match='Channel write failed'):
+        rig.bridge._poll()
+    assert port.write.call_count == 1
+    assert port.write.call_args.args[0][2:4] == b'\x0e\x03'
+    assert not rig.values('lab/last_success')
+
+
+def test_command_arriving_during_serial_read_keeps_reply_slot(rig, monkeypatch):
+    start_probe(rig)
+    rig.events.clear()
+    commands = queue.Queue()
+    monkeypatch.setattr(server, '_commands', commands)
+    rig.feed(rig.system())
+    alarm = rig.bridge._alarm
+    read = alarm._read_serial_status
+
+    def read_with_command():
+        frame = read()
+        commands.put_nowait((480, pima.Arm.HOME1, {1}))
+        return frame
+
+    monkeypatch.setattr(alarm, '_read_serial_status', read_with_command)
+    rig.bridge._poll()
+    assert rig.values('send') == [b'\x05\x00']
+    assert commands.qsize() == 1
+
+
+@pytest.mark.parametrize('invalid', ['expired', 'truncated', 'wrong_address'])
+def test_probe_requires_authenticated_complete_serial_system(rig, invalid):
+    start_probe(rig)
+    rig.events.clear()
+    if invalid == 'expired':
+        packet = rig.system(authenticated=False)
+    elif invalid == 'wrong_address':
+        packet = rig.frame(5, 1, rig.system()[7:-2], address=1)
+    else:
+        packet = rig.frame(5, 1, b'\x01')
+    claim = Mock(return_value=True)
+    rig.feed(packet)
+    try:
+        result = rig.bridge._alarm.get_status(max_retries=1, poll_login='0123', claim_probe=claim)
+    except pima.Error:
+        assert invalid != 'expired'
+    else:
+        assert not result['logged in'] and invalid == 'expired'
+    claim.assert_not_called()
+    assert rig.values('send') == [b'\x05\x00']
 
 
 def test_probe_interleaved_system_is_observed_without_retry(rig):
@@ -559,6 +650,7 @@ def test_probe_interleaved_system_is_observed_without_retry(rig):
     r.events.clear()
     r.feed(r.system(opened=1), r.system(alarming=1), r.outputs(3), r.system())
     r.bridge._poll()
+    assert r.values('send') == [b'\x0e\x03', b'\x05\x00']
     assert r.bridge.get_status()['alarmed zones'] == {1}
     r.bridge._poll()
     assert r.values('send').count(b'\x0e\x03') == 1
@@ -579,7 +671,7 @@ def test_probe_failure_does_not_retry_or_extend_freshness(rig, failure):
     assert r.bridge.is_available() and r.bridge._last_success == 480
     r.feed(r.system(opened=1))
     r.bridge._poll()
-    assert r.values('send') == [b'\x05\x00', b'\x0e\x03', b'\x05\x00']
+    assert r.values('send') == [b'\x0e\x03', b'\x05\x00']
     assert r.bridge.get_status()['open zones'] == {1}
     assert len(r.values('lab/last_success')) == 2
 
@@ -592,12 +684,20 @@ def test_idle_renews_and_restarts_probe_timer(rig, during_probe):
     idle = r.frame(5, 0, bytes(2))
     r.feed(*([r.system()] if during_probe else []), idle, r.system(opened=1))
     r.bridge._poll()
+    assert r.values('send') == ([b'\x0e\x03'] if during_probe else []) + [b'\x0f\x04', b'\x05\x00']
     assert r.bridge.get_status()['open zones'] == {1}
-    r.advance(479)
+    r.advance(478)
+    r.feed(r.system())
+    r.bridge._poll()
+    r.advance(1)
     r.feed(r.system())
     r.bridge._poll()
     assert r.values('send').count(b'\x0f\x04') == 1
     assert r.values('send').count(b'\x0e\x03') == int(during_probe)
+    r.advance(1)
+    r.feed(r.system(), r.outputs())
+    r.bridge._poll()
+    assert r.values('send').count(b'\x0e\x03') == int(during_probe) + 1
 
 
 def test_probe_cannot_accept_expired_session(rig):

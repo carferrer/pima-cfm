@@ -1,5 +1,5 @@
 name: "PIMA Alarms"
-version: "2026.12.20.02"
+version: "2026.12.20.03"
 breaking_versions:
   - "2026.12.06"
 slug: "pima"
