@@ -42,7 +42,7 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
-VERSION = '2026.12.20.03'
+VERSION = '2026.12.20.04'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
@@ -346,12 +346,19 @@ class AlarmServer(threading.Thread):
                     try:
                         self._poll()
                         delay = 1
+                    except pima.PollSilence:
+                        # The next poll starts offline and cannot take this path
+                        # again until a complete authenticated sample recovers it.
+                        self._invalidate()
+                        self._probe_anchor = None
+                        logging.warning('Alarm unavailable; serial silence, listening once without reopening.')
+                        delay = 0
                     except pima.Error:
                         # Invalidate before a waiting command can use this session.
                         self._invalidate()
                         self._disconnect()
-                        logging.warning('Alarm unavailable; reconnecting after backoff.')
-                        delay = min(delay * 2, 60)
+                        delay = max(1, min(delay * 2, 60))
+                        logging.warning('Alarm unavailable; reconnecting after backoff (%d s).', delay)
                 self._halt.wait(delay)
         finally:
             self._invalidate()
