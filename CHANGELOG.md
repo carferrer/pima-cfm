@@ -1,3 +1,16 @@
+# Versión 2026.12.20.04
+
+- Distingue en DEBUG el silencio del puerto, las tramas incompletas o
+  inválidas y los posibles fallos de CRC. Registra los fallos de apertura,
+  lectura y escritura sin mostrar tramas ni credenciales.
+- Tras el primer silencio en una sesión serie activa, marca el panel como
+  no disponible y escucha una vez más sin cerrar el puerto. Si persiste
+  el silencio, vuelve a abrirlo con esperas progresivas.
+- Durante la renovación serie, permite un único reintento anticipado de
+  LOGIN al recibir otra trama IDLE válida. La mejora de tiempo depende
+  de la respuesta de la central y queda pendiente de validación real.
+- No requiere cambios de configuración.
+
 # Versión 2026.12.20.03
 
 - Cambia el mantenimiento experimental de la sesión serie. Cuando vence el

@@ -178,6 +178,29 @@ equal periods with the same panel interval. At DEBUG level look for
 `Serial session probe`. The log distinguishes an OUTPUTS reply from an
 interleaved SYSTEM frame. Set the interval back to `0` to stop the experiment.
 
+### Serial recovery and renewal
+
+When an established serial poll receives zero bytes for seven seconds,
+the bridge marks the panel offline immediately. It listens once more on
+the same port without sending anything first. A second timeout closes
+the port and starts reconnect delays of 1, 2, 4, 8 seconds and so on,
+capped at 60 seconds. A failed initial connection, an I/O error or
+unrecoverable invalid data skips the extra listen. Normal operation
+resumes only after a fresh authenticated status and any required outputs.
+Commands remain blocked while offline.
+
+During an active serial renewal, a fresh valid IDLE directly after LOGIN
+permits one more LOGIN instead of the usual acknowledgement. Further
+IDLEs are acknowledged while waiting for SYSTEM, with a limit of four
+reply frames in total. Silence or a failed write cannot trigger a resend.
+This does not change the startup handshake, TCP or arm/disarm commands.
+
+At DEBUG level, look for `Serial renewal` and `Serial status`. Diagnostics
+include elapsed time, bytes received and failed CRC candidates. The scanner
+checks overlapping frames, so the CRC count is not a count of lost samples.
+Serial I/O warnings identify the operation without printing the frame,
+credentials or exception text.
+
 ### Diagnostic timestamp
 
 The diagnostic sensor **Última lectura correcta** remains visible during a
