@@ -204,6 +204,123 @@ def test_renewal_retry_uses_next_idle_only(rig, extra_idle, caplog):
     assert server._settings.login not in caplog.text
 
 
+@pytest.mark.parametrize('rig', [32, 96, 144], indirect=True)
+@pytest.mark.parametrize('enabled,age,expected', [
+    (False, 1.4, 0), (True, 0.1, 0.2), (True, 1.4, 0.2), (True, 1.5, 0.1),
+    (True, 1.6, 0), (True, 1.7, 0), (True, 5.3, 0),
+])
+def test_adaptive_wait_only_on_first_serial_login(rig, enabled, age, expected, caplog):
+    server._settings.poll_outputs = False
+    server._settings.adaptive_serial_renewal = enabled
+    server._settings.login = '678912'
+    caplog.set_level('DEBUG')
+    idle = rig.frame(5, 0, bytes(2))
+    rig.advance(100)
+    rig.feed(rig.system(), idle, idle, rig.system(opened=1))
+    rig.bridge._poll()
+    rig.advance(age)
+    rig.bridge._poll()
+    sent = [(data, t) for topic, data, t in rig.events if topic == 'send']
+    assert [data for data, _ in sent] == [b'\x05\x00', b'\x0f\x04', b'\x0f\x04', b'\x05\x00']
+    first = 100 + age + expected
+    # The existing one-second read guard follows each LOGIN.
+    assert [t for _, t in sent] == pytest.approx([100, first, first + 1, first + 2])
+    assert [t for topic, _, t in rig.events if topic == 'lab/last_success'] == pytest.approx([100, first + 2])
+    assert rig.values('lab/LWT') == ['online']
+    assert rig.bridge.get_status()['open zones'] == {1}
+    assert caplog.text.count('Serial renewal timing') == int(enabled)
+    assert server._settings.login not in caplog.text
+
+
+@pytest.mark.parametrize('source', ['queued', 'dequeued', 'direct', 'arriving', 'stop'])
+def test_adaptive_wait_yields_to_commands_and_shutdown(rig, source, monkeypatch):
+    server._settings.poll_outputs = False
+    server._settings.adaptive_serial_renewal = True
+    server._settings.login = '0123'
+    commands = queue.Queue()
+    monkeypatch.setattr(server, '_commands', commands)
+    rig.feed(rig.system(), rig.frame(5, 0, bytes(2)), rig.system())
+    rig.bridge._poll()
+    rig.advance(1.4)
+
+    def interrupt(delay):
+        rig.advance(delay)
+        if delay < 1:
+            assert rig.bridge.is_available()
+            if source == 'stop':
+                rig.bridge.stop()
+            else:
+                commands.put_nowait(object())
+
+    if source in ('queued', 'dequeued'):
+        commands.put_nowait(object())
+        if source == 'dequeued':
+            commands.get_nowait()
+    elif source == 'direct':
+        rig.bridge._waiting_commands = 1
+    else:
+        monkeypatch.setattr(pima.time, 'sleep', interrupt)
+    if source == 'stop':
+        with pytest.raises(pima.Error, match='Stopping'):
+            rig.bridge._poll()
+        assert rig.values('send') == [b'\x05\x00']
+        assert len(rig.values('lab/last_success')) == 1
+        return
+    rig.bridge._poll()
+    assert rig.values('send') == [b'\x05\x00', b'\x0f\x04', b'\x05\x00']
+    times = [t for topic, data, t in rig.events if topic == 'send' and data == b'\x0f\x04']
+    assert times == pytest.approx([1.42 if source == 'arriving' else 1.4])
+
+
+@pytest.mark.parametrize('case', ['startup', 'tcp', 'invalid', 'silence'])
+def test_adaptive_wait_not_used_outside_established_serial_idle(rig, case, monkeypatch):
+    server._settings.poll_outputs = False
+    server._settings.adaptive_serial_renewal = True
+    server._settings.login = '0123'
+    hook = Mock(side_effect=AssertionError('unexpected renewal delay'))
+    monkeypatch.setattr(rig.bridge, '_wait_for_renewal', hook)
+    idle = rig.frame(5, 0, bytes(2))
+    if case == 'startup':
+        rig.feed(idle, idle, idle, rig.system())
+        rig.bridge._poll()
+        assert rig.bridge.is_available()
+    else:
+        rig.feed(rig.system())
+        rig.bridge._poll()
+        if case == 'tcp':
+            server._settings.pima_host = 'example.invalid'
+            get = Mock(return_value=rig.bridge.get_status())
+            monkeypatch.setattr(rig.bridge._alarm, 'get_status', get)
+            rig.bridge._poll()
+            get.assert_called_once_with(poll_login=server._settings.login)
+        else:
+            packets = [] if case == 'silence' else [idle[:-1] + bytes([idle[-1] ^ 1])]
+            feed_periodic_serial(rig, packets, 2)
+            with pytest.raises(pima.Error):
+                rig.bridge._poll()
+            assert rig.values('send') == [b'\x05\x00']
+    hook.assert_not_called()
+
+
+@pytest.mark.parametrize('outputs', [False, True])
+def test_adaptive_first_attempt_with_outputs_or_keepalive(rig, outputs):
+    server._settings.adaptive_serial_renewal = True
+    server._settings.session_keepalive_interval = 480
+    server._settings.poll_outputs = outputs
+    server._settings.login = '0123'
+    extra = [rig.outputs(1)] if outputs else []
+    rig.feed(rig.system(), *extra, rig.frame(5, 0, bytes(2)), rig.system(opened=1), *extra)
+    rig.bridge._poll()
+    rig.advance(1.5 - pima.time.monotonic())
+    rig.bridge._poll()
+    times = [t for topic, data, t in rig.events if topic == 'send' and data == b'\x0f\x04']
+    assert times == pytest.approx([1.6])
+    assert rig.values('send').count(b'\x0e\x03') == (2 if outputs else 0)
+    assert rig.bridge.get_status()['outputs'] == ({0} if outputs else None)
+    assert rig.bridge.get_status()['open zones'] == {1}
+    assert len(rig.values('lab/last_success')) == 2
+
+
 @pytest.mark.parametrize('failure', ['idles', 'crc', 'partial', 'write', 'unauthenticated'])
 def test_renewal_retry_requires_valid_reply_and_never_loops(rig, failure):
     server._settings.poll_outputs = False
@@ -885,15 +1002,19 @@ def test_probe_failure_does_not_retry_or_extend_freshness(rig, failure):
     assert len(r.values('lab/last_success')) == 2
 
 
+@pytest.mark.parametrize('adaptive', [False, True])
 @pytest.mark.parametrize('during_probe', [False, True])
-def test_idle_renews_and_restarts_probe_timer(rig, during_probe):
+def test_idle_renews_and_restarts_probe_timer(rig, during_probe, adaptive):
     r = rig
     start_probe(r)
+    server._settings.adaptive_serial_renewal = adaptive
     r.events.clear()
     idle = r.frame(5, 0, bytes(2))
     r.feed(*([r.system()] if during_probe else []), idle, r.system(opened=1))
     r.bridge._poll()
     assert r.values('send') == ([b'\x0e\x03'] if during_probe else []) + [b'\x0f\x04', b'\x05\x00']
+    times = [t for topic, data, t in r.events if topic == 'send' and data == b'\x0f\x04']
+    assert times == pytest.approx([481 if during_probe else 480 + (0.2 if adaptive else 0)])
     assert r.bridge.get_status()['open zones'] == {1}
     r.advance(478)
     r.feed(r.system())

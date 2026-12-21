@@ -44,6 +44,7 @@ class Settings:
     ssl_cert: str = ''
     ssl_key: str = ''
     log_level: str = 'WARNING'
+    adaptive_serial_renewal: bool = False
 
     @classmethod
     def from_dict(cls, data):

@@ -291,7 +291,8 @@ class Alarm(object):
     raise Error('Serial status wait timed out or exceeded byte limit.')
 
   def get_status(self, max_retries=3, *, after_login=False, poll_login=None,
-                 claim_probe: typing.Optional[typing.Callable[[], bool]] = None) -> Status:
+                 claim_probe: typing.Optional[typing.Callable[[], bool]] = None,
+                 before_renewal: typing.Optional[typing.Callable[[], None]] = None) -> Status:
     """Returns the current alarm status.
 
     Args:
@@ -301,6 +302,8 @@ class Alarm(object):
             IDLE. An empty string keeps the original startup handshake.
         claim_probe: For a valid, authenticated serial SYSTEM only. If claimed,
             READ replaces IDLE and the poller must collect the reply separately.
+        before_renewal: Optional timing hook for the first LOGIN on a valid
+            serial poll IDLE. Retries keep their original response slot.
 
     Returns:
         Status dictionary containing the alarm state
@@ -310,6 +313,8 @@ class Alarm(object):
       if serial_poll:
         response = self._read_serial_status(active_poll=bool(poll_login) and attempt == 0)
         if poll_login and self._is_idle(response):
+          if before_renewal is not None:
+            before_renewal()
           return self.login(poll_login, idle_received=True)
         if (poll_login and claim_probe is not None
             and response[2:4] == self._Message.STATUS.value + self._Channel.SYSTEM.value):

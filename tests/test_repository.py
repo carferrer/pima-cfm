@@ -54,6 +54,21 @@ def test_session_keepalive_option():
             Settings.from_dict({**options, name: invalid})
 
 
+def test_adaptive_serial_renewal_is_opt_in():
+    name = 'adaptive_serial_renewal'
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    labels = yaml.safe_load((ROOT / 'translations/es.yaml').read_text(encoding='utf-8'))
+    options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
+    assert labels['configuration'][name]['description']
+    assert config['schema'][name] == 'bool?'
+    assert config['options'][name] is False
+    assert Settings.from_dict(options).adaptive_serial_renewal is False
+    assert Settings.from_dict({**options, name: True}).adaptive_serial_renewal is True
+    for invalid in (1, 0, 'true', 'false'):
+        with pytest.raises(ValueError):
+            Settings.from_dict({**options, name: invalid})
+
+
 def test_output_options_are_independent_and_preserve_legacy_defaults():
     config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
     options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
