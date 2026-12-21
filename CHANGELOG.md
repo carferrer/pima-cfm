@@ -1,3 +1,14 @@
+# Versión 2026.12.21
+
+- Añade `adaptive_serial_renewal`, una opción experimental desactivada por
+  defecto. Si llega una trama IDLE antes de 1,6 s desde la última lectura
+  correcta, permite esperar hasta 200 ms antes del primer LOGIN serie.
+- Las órdenes pendientes tienen prioridad sobre la espera. Se conserva el
+  único reintento al recibir otra trama IDLE válida. El registro DEBUG
+  indica la antigüedad de la lectura y la espera aplicada.
+- No requiere cambios de configuración. Queda por comprobar en la central
+  si la espera reduce los reintentos.
+
 # Versión 2026.12.20.04
 
 - Distingue en DEBUG el silencio del puerto, las tramas incompletas o

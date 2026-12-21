@@ -1,5 +1,5 @@
 name: "PIMA Alarms"
-version: "2026.12.20.04"
+version: "2026.12.21"
 breaking_versions:
   - "2026.12.06"
 slug: "pima"
@@ -30,6 +30,7 @@ options:
   zones: "32"
   poll_outputs: true
   session_keepalive_interval: 0
+  adaptive_serial_renewal: false
   trigger_from_outputs: true
   cleanup_legacy_panel: false
   show_arm_home: true
@@ -53,6 +54,7 @@ schema:
   zones: "list(32|96|144)?"
   poll_outputs: "bool?"
   session_keepalive_interval: "int(0,3600)?"
+  adaptive_serial_renewal: "bool?"
   trigger_from_outputs: "bool?"
   cleanup_legacy_panel: "bool?"
   show_arm_home: "bool?"

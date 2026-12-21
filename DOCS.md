@@ -56,6 +56,7 @@ see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-202
 | zones | 32; supported values are 32, 96 and 144 |
 | poll_outputs | true. Read physical outputs after each SYSTEM poll and arm/disarm response. |
 | session_keepalive_interval | 0 disables the experiment. Otherwise 60–3600 seconds between serial probes, only when poll_outputs is false. |
+| adaptive_serial_renewal | false. Experimental timing for the first LOGIN during an active serial poll. See [adaptive renewal](#adaptive-serial-renewal). |
 | trigger_from_outputs | true. Use outputs 0 and 1 for the MQTT panel's triggered state when polled. |
 | cleanup_legacy_panel | false. Temporary, verified [duplicate discovery cleanup](docs/UPGRADE-2026.12.md#panel-discovery-migration) with discovery consumers disconnected. |
 | serialport | Explicit serial device, or autodetect only when exactly one exists |
@@ -177,6 +178,28 @@ Compare login frequency, gaps between SYSTEM samples and availability over
 equal periods with the same panel interval. At DEBUG level look for
 `Serial session probe`. The log distinguishes an OUTPUTS reply from an
 interleaved SYSTEM frame. Set the interval back to `0` to stop the experiment.
+
+### Adaptive serial renewal
+
+Leave `adaptive_serial_renewal: false` for the existing immediate response.
+With `true`, an early, valid IDLE during normal serial polling can delay the
+first LOGIN until 1.6 seconds after the last authenticated SYSTEM sample.
+The requested delay is capped at 200 ms. For example, an IDLE at 1.5 seconds
+adds 100 ms. At 1.6 seconds or later there is no extra wait. These are
+experimental timings, not guaranteed panel response windows.
+
+Pending commands skip this delay. During the wait the bridge checks for
+commands and shutdown every 20 ms. The serial exchange still has to finish
+before a command can use the port. The five-second command deadline and
+15-second freshness check stay in force. A retry never adds this wait.
+Startup, TCP, commands and replies to maintenance probes are unchanged.
+The option works independently of `poll_outputs` and `session_keepalive_interval`.
+
+For a comparison, change only this option. Compare the fraction of renewals
+that need a retry, the gaps between successful readings and any availability
+losses. DEBUG logs show the sample age and actual wait separately from the
+LOGIN exchange. Restore `false` if delays, command expirations or failures
+increase. No MQTT discovery changes are needed.
 
 ### Serial recovery and renewal
 

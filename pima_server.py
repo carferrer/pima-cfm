@@ -42,10 +42,12 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
-VERSION = '2026.12.20.04'
+VERSION = '2026.12.21'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
+RENEWAL_TARGET_SECONDS = 1.6
+RENEWAL_MAX_WAIT = 0.2
 _settings = Settings()
 _pima_server = None
 _mqtt_client = None
@@ -296,11 +298,13 @@ class AlarmServer(threading.Thread):
             return probe
 
         login = _settings.login if self.is_available() else ''
-        if (_settings.session_keepalive_interval and not _settings.poll_outputs
-                and not _settings.pima_host):
-            status = self._alarm.get_status(poll_login=login, claim_probe=claim_probe)
-        else:
-            status = self._alarm.get_status(poll_login=login)
+        serial_options = {}
+        if login and not _settings.pima_host:
+            if _settings.session_keepalive_interval and not _settings.poll_outputs:
+                serial_options['claim_probe'] = claim_probe
+            if _settings.adaptive_serial_renewal:
+                serial_options['before_renewal'] = self._wait_for_renewal
+        status = self._alarm.get_status(poll_login=login, **serial_options)
         for _ in range(3):
             if status.get('logged in'):
                 break
@@ -317,6 +321,33 @@ class AlarmServer(threading.Thread):
             if sample is not None:
                 self._process_status(sample)
 
+    def _can_delay_serial_reply(self):
+        # A dequeued MQTT command stays unfinished until the worker returns.
+        with _commands.all_tasks_done:
+            if _commands.unfinished_tasks:
+                return False
+        with self._status_lock:
+            return not self._waiting_commands and self._fresh()
+
+    def _wait_for_renewal(self):
+        # Hold the reply slot, but never sleep with the status or queue lock.
+        start = time.monotonic()
+        with self._status_lock:
+            if not self._fresh():
+                return
+            age = start - self._last_success
+        deadline = start + min(RENEWAL_MAX_WAIT, RENEWAL_TARGET_SECONDS - age)
+        while True:
+            if self._halt.is_set() or _stop.is_set():
+                raise pima.Error('Stopping.')
+            if time.monotonic() >= deadline or not self._can_delay_serial_reply():
+                break
+            remaining = deadline - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, 0.02))
+        logging.debug('Serial renewal timing: previous sample age=%.3f s, wait=%.3f s.',
+                      age, time.monotonic() - start)
+
     def _claim_probe(self):
         # Called under _alarm_lock at the actual reply slot, after validating SYSTEM.
         interval = _settings.session_keepalive_interval
@@ -327,13 +358,8 @@ class AlarmServer(threading.Thread):
             self._probe_anchor = max(self._probe_anchor, self._alarm.last_login_at)
         if now - self._probe_anchor < interval or self._halt.is_set() or _stop.is_set():
             return False
-        # Include MQTT work already dequeued by the worker and direct HTTP callers.
-        with _commands.all_tasks_done:
-            if _commands.unfinished_tasks:
-                return False
-        with self._status_lock:
-            if self._waiting_commands or not self._fresh():
-                return False
+        if not self._can_delay_serial_reply():
+            return False
         # Even a lost reply uses up this interval. Never retry a probe on SYSTEM.
         self._probe_anchor = now
         return True

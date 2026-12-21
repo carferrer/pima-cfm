@@ -8,7 +8,7 @@ with open(path.join(this_directory, 'README.md'), encoding='utf-8') as f:
 
 setuptools.setup(
     name='pima',
-    version='2026.12.20.04',
+    version='2026.12.21',
     description='Interface for negotiation with PIMA Hunter Pro alarms.',
     long_description=long_description,
     long_description_content_type='text/markdown',
