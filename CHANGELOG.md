@@ -1,3 +1,15 @@
+# Versión 2026.12.27
+
+- Añade `renewal_pattern_extra_ms`, una prueba opcional para la renovación
+  serie con espera adaptativa. El valor predeterminado es 0 y conserva el
+  comportamiento de la versión anterior.
+- La espera adicional solo se aplica al primer LOGIN si entre la lectura
+  que confirmó la renovación anterior y la última lectura válida han pasado
+  entre 595,720 y 595,760 segundos. La espera total solicitada sigue limitada
+  a 200 ms. Las órdenes pendientes mantienen la prioridad.
+- El registro DEBUG muestra las coincidencias y el tiempo adicional previsto.
+  Queda por comprobar en la central si disminuyen los reintentos.
+
 # Versión 2026.12.21
 
 - Añade `adaptive_serial_renewal`, una opción experimental desactivada por

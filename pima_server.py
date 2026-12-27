@@ -42,12 +42,14 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
-VERSION = '2026.12.21'
+VERSION = '2026.12.27'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
 RENEWAL_TARGET_SECONDS = 1.6
 RENEWAL_MAX_WAIT = 0.2
+RENEWAL_PATTERN_MS = 595_740
+RENEWAL_TOLERANCE_MS = 20
 _settings = Settings()
 _pima_server = None
 _mqtt_client = None
@@ -336,7 +338,15 @@ class AlarmServer(threading.Thread):
             if not self._fresh():
                 return
             age = start - self._last_success
-        deadline = start + min(RENEWAL_MAX_WAIT, RENEWAL_TARGET_SECONDS - age)
+        base_wait = min(RENEWAL_MAX_WAIT, max(0, RENEWAL_TARGET_SECONDS - age))
+        extra = 0.0
+        if _settings.renewal_pattern_extra_ms and age + RENEWAL_MAX_WAIT < STATUS_TTL:
+            interval = self._alarm.serial_renewal_interval_ms
+            if interval is not None and abs(interval - RENEWAL_PATTERN_MS) <= RENEWAL_TOLERANCE_MS:
+                extra = min(RENEWAL_MAX_WAIT - base_wait, _settings.renewal_pattern_extra_ms / 1000)
+                logging.debug('Serial renewal pattern: interval=%d ms, planned extra=%.0f ms.',
+                              interval, extra * 1000)
+        deadline = start + base_wait + extra
         while True:
             if self._halt.is_set() or _stop.is_set():
                 raise pima.Error('Stopping.')

@@ -2,6 +2,9 @@ configuration:
   adaptive_serial_renewal:
     name: Espera adaptativa al renovar la sesión serie (experimental)
     description: Desactivada por defecto. Si llega una trama IDLE antes de 1,6 s desde la última lectura, espera hasta 200 ms antes del primer LOGIN. Omite la espera si hay órdenes pendientes. No afecta al arranque, a TCP ni al reintento.
+  renewal_pattern_extra_ms:
+    name: Espera adicional al detectar el patrón de renovación (ms)
+    description: Experimental. Requiere conexión serie y espera adaptativa. Admite de 0 a 200 ms. El valor 0 la desactiva. Solo se aplica al primer LOGIN si entre la lectura que confirmó la renovación anterior y la última lectura válida han pasado de 595,720 a 595,760 segundos. La espera total se limita a 200 ms y las órdenes tienen prioridad.
   session_keepalive_interval:
     name: Mantenimiento de sesión serie (experimental)
     description: Con la consulta habitual de salidas desactivada, realiza una lectura puntual de salidas sin usar sus valores. 0 lo desactiva. Admite de 60 a 3600 segundos. Para la prueba, 480 segundos.
