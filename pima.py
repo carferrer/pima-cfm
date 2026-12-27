@@ -152,6 +152,9 @@ class Alarm(object):
     self._socket = None
     self._io_timeout = 2.0
     self.last_login_at = None
+    self._serial_frame_at = None
+    self._last_system_at = None
+    self._renewed_at = None
     if zones not in self._ZONES_TO_MODULE_ID:
       raise Error('Unsupported zone count.')
     if serialport is not None:
@@ -186,9 +189,17 @@ class Alarm(object):
   def __exit__(self, unused_type, unused_value, unused_traceback) -> None:
     self._close()
 
+  @property
+  def serial_renewal_interval_ms(self) -> typing.Optional[int]:
+    """Time between the SYSTEM confirming renewal and the latest valid SYSTEM."""
+    if self._renewed_at is None or self._last_system_at is None:
+      return None
+    return round((self._last_system_at - self._renewed_at) * 1000)
+
   def login(self, code: str, *, idle_received=False) -> Status:
     if not isinstance(code, str) or not re.fullmatch(r'[0-9]{4,6}', code):
       raise Error('Invalid installer code format.')
+    self._renewed_at = None
     data = bytes([int(digit) for digit in code]).ljust(6, b'\xff')
     if not idle_received:
       self._read_message(session=True)
@@ -199,6 +210,7 @@ class Alarm(object):
     if status.get('logged in'):
       self.last_login_at = time.monotonic()
       if renewing:
+        self._renewed_at = self._last_system_at
         logging.debug('Serial renewal completed in %.3f s.', self.last_login_at - started)
     return status
 
@@ -279,6 +291,8 @@ class Alarm(object):
         if discarded:
           logging.debug('Serial stream resynchronized after %d bytes (CRC candidates failed=%d).',
                         discarded, bad_crc)
+        # Preserve the last byte's arrival time across decoding and the ACK.
+        self._serial_frame_at = now
         logging.debug('Received frame (%d bytes).', len(data) + 2)
         return data
     reason = 'silence' if not received else ('bad CRC candidate' if bad_crc else 'incomplete or invalid frame')
@@ -309,6 +323,9 @@ class Alarm(object):
         Status dictionary containing the alarm state
     """
     serial_poll = self._socket is None and (poll_login is not None or after_login)
+    if poll_login == '':
+      # Recovery after serial silence can reuse the same open port.
+      self._renewed_at = None
     for attempt in range(max_retries):
       if serial_poll:
         response = self._read_serial_status(active_poll=bool(poll_login) and attempt == 0)
@@ -430,6 +447,8 @@ class Alarm(object):
     flags = response[index]
     data['logged in'] = bool(flags & 1 << 0)
     data['command ack'] = bool(flags & 1 << 1)
+    if self._socket is None:
+      self._last_system_at = self._serial_frame_at if data['logged in'] else None
     return data
 
   def arm(self, mode: Arm, partitions: Partitions, *,
@@ -589,6 +608,9 @@ class Alarm(object):
             continue
           raise Error('Incomplete frame.')
 
+        if self._socket is None:
+          # A SYSTEM can also arrive during an output read or command.
+          self._serial_frame_at = time.monotonic()
         logging.debug('Received frame (%d bytes).', len(data))
         data, crc = data[:-2], int.from_bytes(data[-2:], byteorder='big')
 

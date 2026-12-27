@@ -69,6 +69,21 @@ def test_adaptive_serial_renewal_is_opt_in():
             Settings.from_dict({**options, name: invalid})
 
 
+def test_renewal_pattern_extra_is_opt_in_and_bounded():
+    name = 'renewal_pattern_extra_ms'
+    config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
+    labels = yaml.safe_load((ROOT / 'translations/es.yaml').read_text(encoding='utf-8'))
+    options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')
+    assert labels['configuration'][name]['description']
+    assert config['schema'][name] == 'int(0,200)?'
+    assert Settings.from_dict(options).renewal_pattern_extra_ms == config['options'][name] == 0
+    for value in (0, 1, 100, 200):
+        assert Settings.from_dict({**options, name: value}).renewal_pattern_extra_ms == value
+    for invalid in (-1, 201, True, 100.0, '100'):
+        with pytest.raises(ValueError):
+            Settings.from_dict({**options, name: invalid})
+
+
 def test_output_options_are_independent_and_preserve_legacy_defaults():
     config = yaml.safe_load((ROOT / 'config.yaml').read_text(encoding='utf-8'))
     options = dict(login='0123', mqtt_user='test', mqtt_pass='fake')

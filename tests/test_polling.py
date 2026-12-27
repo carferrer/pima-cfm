@@ -232,16 +232,116 @@ def test_adaptive_wait_only_on_first_serial_login(rig, enabled, age, expected, c
     assert server._settings.login not in caplog.text
 
 
-@pytest.mark.parametrize('source', ['queued', 'dequeued', 'direct', 'arriving', 'stop'])
-def test_adaptive_wait_yields_to_commands_and_shutdown(rig, source, monkeypatch):
+def prepare_renewal_pattern(rig, interval_ms=595740, *, retry=False):
+    """Keep the session fresh between two endpoints measured on the wire."""
     server._settings.poll_outputs = False
     server._settings.adaptive_serial_renewal = True
+    server._settings.renewal_pattern_extra_ms = 100
     server._settings.login = '0123'
-    commands = queue.Queue()
-    monkeypatch.setattr(server, '_commands', commands)
+    idle = rig.frame(5, 0, bytes(2))
+    rig.feed(rig.system(), idle, *([idle] if retry else []), rig.system())
+    rig.bridge._poll()
+    assert rig.bridge._alarm.serial_renewal_interval_ms is None
+    rig.advance(2)
+    rig.bridge._poll()
+    assert rig.bridge._alarm.serial_renewal_interval_ms == 0
+    # Sample sparsely on the virtual clock, always inside the 15 s freshness limit.
+    rig.feed(rig.system() * 50)
+    for _ in range(50):
+        rig.advance(interval_ms / 50000)
+        rig.bridge._poll()
+    assert rig.bridge._alarm.serial_renewal_interval_ms == interval_ms
+    rig.events.clear()
+
+
+@pytest.mark.parametrize('rig', [96], indirect=True)
+@pytest.mark.parametrize('interval,age,extra,adaptive,expected', [
+    (595719, 1.7, 100, True, 0), (595720, 1.7, 100, True, 0.1),
+    (595740, 1.7, 100, True, 0.1), (595760, 1.7, 100, True, 0.1),
+    (595761, 1.7, 100, True, 0), (595761, 1.47, 100, True, 0.13),
+    (595740, 1.47, 100, True, 0.2), (595740, 1.47, 25, True, 0.155),
+    (595740, 1.47, 0, True, 0.13), (595740, 1.47, 100, False, 0),
+    (595740, 1.2, 200, True, 0.2), (595740, 14.9, 200, True, 0),
+])
+def test_pattern_wait_only_on_first_login(rig, interval, age, extra, adaptive, expected, caplog):
+    prepare_renewal_pattern(rig, interval, retry=True)
+    server._settings.renewal_pattern_extra_ms = extra
+    server._settings.adaptive_serial_renewal = adaptive
+    idle = rig.frame(5, 0, bytes(2))
+    rig.feed(idle, idle, rig.system(opened=1))
+    rig.advance(age)
+    start = pima.time.monotonic()
+    caplog.set_level('DEBUG')
+    rig.bridge._poll()
+    assert rig.values('send') == [b'\x0f\x04', b'\x0f\x04', b'\x05\x00']
+    assert [t - start for topic, _, t in rig.events if topic == 'send'] == pytest.approx(
+        [expected, expected + 1, expected + 2], abs=1e-6)
+    assert rig.bridge._alarm.serial_renewal_interval_ms == 0
+    assert rig.bridge.get_status()['open zones'] == {1}
+    assert len(rig.values('lab/last_success')) == 1
+    assert not rig.values('lab/LWT')
+    match = adaptive and extra > 0 and age < 14.8 and 595720 <= interval <= 595760
+    assert caplog.text.count('Serial renewal pattern') == int(match)
+    assert server._settings.login not in caplog.text
+
+
+def test_pattern_uses_system_arrival_before_ack_and_interleaved_probe(rig):
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    alarm = rig.bridge._alarm
     rig.feed(rig.system(), rig.frame(5, 0, bytes(2)), rig.system())
     rig.bridge._poll()
-    rig.advance(1.4)
+    write = alarm._channel.write.side_effect
+
+    def delayed_ack(packet):
+        if packet[2:4] == b'\x05\x00':
+            rig.advance(0.08)
+        return write(packet)
+
+    alarm._channel.write.side_effect = delayed_ack
+    rig.bridge._poll()
+    rig.advance(0.92)
+    rig.feed(rig.system(), rig.system())
+    rig.bridge._poll()
+    assert alarm.serial_renewal_interval_ms == 1000
+    assert alarm.read_probe_reply(server._settings.login)['logged in']
+    assert alarm.serial_renewal_interval_ms == 2080
+
+
+@pytest.mark.parametrize('case', ['recovery', 'login', 'failed_renewal'])
+def test_pattern_forgets_previous_session(rig, case):
+    prepare_renewal_pattern(rig)
+    alarm = rig.bridge._alarm
+    idle = rig.frame(5, 0, bytes(2))
+    if case == 'recovery':
+        rig.bridge._invalidate()
+        rig.feed(rig.system())
+        rig.bridge._poll()
+    elif case == 'login':
+        rig.feed(idle, rig.system())
+        alarm.login(server._settings.login)
+    else:
+        rig.feed(idle, rig.system(authenticated=False))
+        with pytest.raises(pima.Error, match='not authenticated'):
+            rig.bridge._poll()
+    assert alarm.serial_renewal_interval_ms is None
+
+
+@pytest.mark.parametrize('pattern', [False, True])
+@pytest.mark.parametrize('source', ['queued', 'dequeued', 'direct', 'arriving', 'stop'])
+def test_adaptive_wait_yields_to_commands_and_shutdown(rig, source, pattern, monkeypatch):
+    commands = queue.Queue()
+    monkeypatch.setattr(server, '_commands', commands)
+    if pattern:
+        prepare_renewal_pattern(rig)
+    else:
+        server._settings.poll_outputs = False
+        server._settings.adaptive_serial_renewal = True
+        server._settings.login = '0123'
+    rig.feed(rig.system(), rig.frame(5, 0, bytes(2)), rig.system())
+    rig.bridge._poll()
+    rig.advance(1.7 if pattern else 1.4)
+    start = pima.time.monotonic()
 
     def interrupt(delay):
         rig.advance(delay)
@@ -269,13 +369,14 @@ def test_adaptive_wait_yields_to_commands_and_shutdown(rig, source, monkeypatch)
     rig.bridge._poll()
     assert rig.values('send') == [b'\x05\x00', b'\x0f\x04', b'\x05\x00']
     times = [t for topic, data, t in rig.events if topic == 'send' and data == b'\x0f\x04']
-    assert times == pytest.approx([1.42 if source == 'arriving' else 1.4])
+    assert times == pytest.approx([start + (0.02 if source == 'arriving' else 0)], abs=1e-6)
 
 
 @pytest.mark.parametrize('case', ['startup', 'tcp', 'invalid', 'silence'])
 def test_adaptive_wait_not_used_outside_established_serial_idle(rig, case, monkeypatch):
     server._settings.poll_outputs = False
     server._settings.adaptive_serial_renewal = True
+    server._settings.renewal_pattern_extra_ms = 100
     server._settings.login = '0123'
     hook = Mock(side_effect=AssertionError('unexpected renewal delay'))
     monkeypatch.setattr(rig.bridge, '_wait_for_renewal', hook)
