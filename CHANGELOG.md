@@ -1,3 +1,15 @@
+# Pendiente de publicación
+
+- Si la central envía IDLE antes de una orden por puerto serie, el complemento
+  renueva la sesión y vuelve a comprobar que puede enviarla dentro del plazo
+  original de cinco segundos.
+- Si llega IDLE después del envío, recupera la sesión y comprueba el estado
+  de las particiones solicitadas sin repetir el armado ni el desarmado.
+- Vuelve a publicar el estado real aunque siga igual para corregir indicaciones
+  transitorias de armado o desarmado. El registro distingue las dos fases de
+  la renovación y avisa si el estado solicitado sigue sin confirmarse.
+- No requiere cambios de configuración.
+
 # Versión 2026.12.27
 
 - Añade `renewal_pattern_extra_ms`, una prueba opcional para la renovación

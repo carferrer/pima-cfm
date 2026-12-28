@@ -120,6 +120,29 @@ Before upgrading check for a retained duplicate and follow the
 [panel migration guide](docs/UPGRADE-2026.12.md#panel-discovery-migration).
 Normal reconnects never clear either panel topic.
 
+### Serial commands and session expiry
+
+The original five-second limit runs from queuing an arm or disarm request
+to sending it to the panel. It includes waiting for the port and any login
+needed before transmission. The same rules apply to MQTT and HTTP.
+
+- If the panel sends a valid IDLE before dispatch, the bridge renews the
+  session first. It checks the original deadline, availability and shutdown
+  again before using the authenticated SYSTEM reply slot. If cancelled,
+  the bridge acknowledges that frame and skips the physical command.
+- If IDLE arrives after dispatch, the bridge renews to read the actual
+  state. It never repeats the physical command. A new valid IDLE may allow
+  one additional LOGIN. This exchange skips the adaptive polling delay.
+- When a requested mode is still unconfirmed on any requested partition,
+  check the actual panel state before deciding whether to send a new request.
+  A successful login alone does not confirm the command.
+
+The next complete reading republishes the panel status even if unchanged,
+so a temporary `arming` or `disarming` indication can clear. Required output
+reads and the normal availability checks still apply. Look for
+`IDLE before dispatch` or `IDLE after dispatch` at INFO level and
+`Alarm command not confirmed` at WARNING level.
+
 ### Readings and availability
 
 The following retained topics are relative to `mqtt_topic`. Grant the bridge
@@ -247,7 +270,9 @@ During an active serial renewal, a fresh valid IDLE directly after LOGIN
 permits one more LOGIN instead of the usual acknowledgement. Further
 IDLEs are acknowledged while waiting for SYSTEM, with a limit of four
 reply frames in total. Silence or a failed write cannot trigger a resend.
-This does not change the startup handshake, TCP or arm/disarm commands.
+The startup handshake and TCP are unchanged. See
+[serial commands and session expiry](#serial-commands-and-session-expiry)
+for the distinction between a LOGIN retry and a physical command.
 
 At DEBUG level, look for `Serial renewal` and `Serial status`. Diagnostics
 include elapsed time, bytes received and failed CRC candidates. The scanner
