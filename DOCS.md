@@ -58,6 +58,8 @@ see the [local MQTT example without TLS](docs/UPGRADE-2026.12.md#example-for-202
 | zones | 32; supported values are 32, 96 and 144 |
 | poll_outputs | true. Read physical outputs after each SYSTEM poll and arm/disarm response. |
 | session_keepalive_interval | 0 disables the experiment. Otherwise 60–3600 seconds between serial probes, only when poll_outputs is false. |
+| adaptive_serial_renewal | false. Experimental timing for the first LOGIN during an active serial poll. See [adaptive renewal](#adaptive-serial-renewal). |
+| renewal_pattern_extra_ms | 0 disables the extra wait. Accepts 0–200 ms. Requires adaptive serial renewal. See [renewal timing experiment](#renewal-timing-experiment). |
 | trigger_from_outputs | true. Use outputs 0 and 1 for the MQTT panel's triggered state when polled. |
 | cleanup_legacy_panel | false. Temporary, verified [duplicate discovery cleanup](docs/UPGRADE-2026.12.md#panel-discovery-migration) with discovery consumers disconnected. |
 | serialport | Explicit serial device, or autodetect only when exactly one exists |
@@ -120,6 +122,29 @@ Before upgrading check for a retained duplicate and follow the
 [panel migration guide](docs/UPGRADE-2026.12.md#panel-discovery-migration).
 Normal reconnects never clear either panel topic.
 
+### Serial commands and session expiry
+
+The original five-second limit runs from queuing an arm or disarm request
+to sending it to the panel. It includes waiting for the port and any login
+needed before transmission. The same rules apply to MQTT and HTTP.
+
+- If the panel sends a valid IDLE before dispatch, the bridge renews the
+  session first. It checks the original deadline, availability and shutdown
+  again before using the authenticated SYSTEM reply slot. If cancelled,
+  the bridge acknowledges that frame and skips the physical command.
+- If IDLE arrives after dispatch, the bridge renews to read the actual
+  state. It never repeats the physical command. A new valid IDLE may allow
+  one additional LOGIN. This exchange skips the adaptive polling delay.
+- When a requested mode is still unconfirmed on any requested partition,
+  check the actual panel state before deciding whether to send a new request.
+  A successful login alone does not confirm the command.
+
+The next complete reading republishes the panel status even if unchanged,
+so a temporary `arming` or `disarming` indication can clear. Required output
+reads and the normal availability checks still apply. Look for
+`IDLE before dispatch` or `IDLE after dispatch` at INFO level and
+`Alarm command not confirmed` at WARNING level.
+
 ### Readings and availability
 
 The following retained topics are relative to `mqtt_topic`. Grant the bridge
@@ -160,8 +185,10 @@ trigger_from_outputs: false
 session_keepalive_interval: 480
 ```
 
-After eight minutes the next authenticated SYSTEM poll may issue one
-READ OUTPUTS. The timer restarts after login, reconnection, a confirmed
+With this example, after eight minutes the next eligible authenticated
+SYSTEM frame receives a single READ OUTPUTS in place of its usual IDLE
+acknowledgement. A valid OUTPUTS reply receives its own acknowledgement.
+The timer restarts after login, reconnection, a confirmed
 arm/disarm response or an attempted probe. Pending commands take priority.
 An exchange already in progress can delay a new command. Its five-second
 dispatch deadline still applies. TCP connections and regular output polling
@@ -175,7 +202,85 @@ A missing reply is not retried. Serial I/O errors still cause a disconnect.
 An OUTPUTS reply alone does not establish that the panel extends its session.
 Compare login frequency, gaps between SYSTEM samples and availability over
 equal periods with the same panel interval. At DEBUG level look for
-`Serial session probe`. Set the interval back to `0` to stop the experiment.
+`Serial session probe`. The log distinguishes an OUTPUTS reply from an
+interleaved SYSTEM frame. Set the interval back to `0` to stop the experiment.
+
+### Adaptive serial renewal
+
+Leave `adaptive_serial_renewal: false` for the existing immediate response.
+With `true`, an early, valid IDLE during normal serial polling can delay the
+first LOGIN until 1.6 seconds after the last authenticated SYSTEM sample.
+The requested delay is capped at 200 ms. For example, an IDLE at 1.5 seconds
+adds 100 ms. At 1.6 seconds or later the base wait is zero. The timing
+is experimental and the panel may still need a retry.
+
+Pending commands skip this delay. During the wait the bridge checks for
+commands and shutdown every 20 ms. The serial exchange still has to finish
+before a command can use the port. The five-second command deadline and
+15-second freshness check stay in force. A retry never adds this wait.
+Startup, TCP, commands and replies to maintenance probes are unchanged.
+The option works independently of `poll_outputs` and `session_keepalive_interval`.
+
+For a comparison, change only this option. Compare the fraction of renewals
+that need a retry, the gaps between successful readings and any availability
+losses. DEBUG logs show the sample age and actual wait separately from the
+LOGIN exchange. Restore `false` if delays, command expirations or failures
+increase. No MQTT discovery changes are needed.
+
+### Renewal timing experiment
+
+Leave `renewal_pattern_extra_ms: 0` to keep the previous behavior. This
+option only takes effect when `adaptive_serial_renewal` is enabled on a
+serial connection. The bridge measures the interval from the authenticated
+SYSTEM that confirmed the previous renewal to the last authenticated SYSTEM
+before the first IDLE. It uses a monotonic clock at frame reception, before
+the ACK. Startup and recovery need a successful renewal to establish a new
+reference.
+
+If the interval rounded to milliseconds is **595720–595760 ms inclusive**,
+the bridge adds the configured time to the base wait before the first LOGIN.
+The total requested wait stays within 200 ms. Pending commands skip the wait
+and a new command interrupts it. The bridge skips the extra time when the
+last sample is within 200 ms of expiring. Retries and replies to maintenance
+probes keep their existing timing.
+
+For example, to try 100 ms with adaptive renewal already enabled, change
+only `renewal_pattern_extra_ms` to `100`. A match with a 130 ms base wait
+requests 200 ms in total. A match with a zero base wait requests 100 ms.
+This pattern is an observation from one installation. Its effect on retries
+has yet to be verified on hardware.
+
+Compare similar periods with the same panel interval. At DEBUG level,
+`Serial renewal pattern` reports a match and the planned extra time.
+`Serial renewal timing` reports the actual total wait. Count retries both
+among matches and across all renewals. Check for longer gaps, expired
+commands and availability losses. Restore `renewal_pattern_extra_ms: 0` to
+end the trial while keeping adaptive renewal enabled.
+
+### Serial recovery and renewal
+
+When an established serial poll receives zero bytes for seven seconds,
+the bridge marks the panel offline immediately. It listens once more on
+the same port without sending anything first. A second timeout closes
+the port and starts reconnect delays of 1, 2, 4, 8 seconds and so on,
+capped at 60 seconds. A failed initial connection, an I/O error or
+unrecoverable invalid data skips the extra listen. Normal operation
+resumes only after a fresh authenticated status and any required outputs.
+Commands remain blocked while offline.
+
+During an active serial renewal, a fresh valid IDLE directly after LOGIN
+permits one more LOGIN instead of the usual acknowledgement. Further
+IDLEs are acknowledged while waiting for SYSTEM, with a limit of four
+reply frames in total. Silence or a failed write cannot trigger a resend.
+The startup handshake and TCP are unchanged. See
+[serial commands and session expiry](#serial-commands-and-session-expiry)
+for the distinction between a LOGIN retry and a physical command.
+
+At DEBUG level, look for `Serial renewal` and `Serial status`. Diagnostics
+include elapsed time, bytes received and failed CRC candidates. The scanner
+checks overlapping frames, so the CRC count is not a count of lost samples.
+Serial I/O warnings identify the operation without printing the frame,
+credentials or exception text.
 
 ### Diagnostic timestamp
 

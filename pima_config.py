@@ -44,6 +44,8 @@ class Settings:
     ssl_cert: str = ''
     ssl_key: str = ''
     log_level: str = 'WARNING'
+    adaptive_serial_renewal: bool = False
+    renewal_pattern_extra_ms: int = 0
 
     @classmethod
     def from_dict(cls, data):
@@ -66,6 +68,8 @@ class Settings:
         interval = settings.session_keepalive_interval
         if interval and not 60 <= interval <= 3600:
             raise ValueError('session_keepalive_interval must be 0 or 60 to 3600 seconds.')
+        if not 0 <= settings.renewal_pattern_extra_ms <= 200:
+            raise ValueError('renewal_pattern_extra_ms must be 0 to 200 milliseconds.')
         if not 0 <= settings.mqtt_discovery_max_zone <= settings.zones:
             raise ValueError('Invalid discovery zone limit.')
         if settings.log_level not in ('CRITICAL', 'ERROR', 'WARNING', 'INFO', 'DEBUG'):

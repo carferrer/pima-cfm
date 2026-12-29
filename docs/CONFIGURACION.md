@@ -1,11 +1,13 @@
 # Configuración de PIMA Alarms en Home Assistant
 
-Referencia de las 37 opciones de la versión **2026.12.20.02**. Los valores de las tablas son los de una instalación nueva. Una actualización puede conservar ajustes distintos.
+Esta guía cubre las 39 opciones de **PIMA 2026.12.29**. Las tablas indican los valores de una instalación nueva. Una actualización puede conservar ajustes distintos.
 
 | Si quieres… | Consulta primero |
 |---|---|
 | Mantener las entidades existentes | [Temas MQTT, número de sensores y rutas de descubrimiento](#entidades-y-descubrimiento-mqtt) |
 | Desactivar las consultas de salidas | [Quién detectará el disparo](#cómo-se-decide-el-estado-del-panel) y [cómo evitar también la lectura puntual](#qué-hace-la-consulta-de-mantenimiento) |
+| Investigar pausas y reintentos de inicio de sesión | [Renovación de la sesión serie](#renovación-de-la-sesión-serie) |
+| Comprobar si la central ha aceptado una orden | [Qué pasa si caduca la sesión al armar o desarmar](#si-caduca-la-sesión-al-armar-o-desarmar) |
 | Elegir qué acciones muestra Home Assistant | [Botones reales y vistas previas](#botones-del-panel) |
 | Saber si el panel o las automatizaciones pedirán un código | [Tabla de permisos por canal](#armado-desarmado-y-códigos) |
 | Resolver un fallo al iniciar | [Combinaciones que impiden arrancar](#combinaciones-que-impiden-arrancar) |
@@ -14,6 +16,7 @@ Referencia de las 37 opciones de la versión **2026.12.20.02**. Los valores de l
 
 - [Conexión a la central](#conexión-a-la-central)
 - [Lecturas, salidas y disparos](#lecturas-salidas-y-disparos)
+- [Renovación de la sesión serie](#renovación-de-la-sesión-serie)
 - [Conexión MQTT y certificados](#conexión-mqtt-y-certificados)
 - [Entidades y descubrimiento MQTT](#entidades-y-descubrimiento-mqtt)
 - [Botones del panel](#botones-del-panel)
@@ -73,6 +76,23 @@ El complemento envía una única petición de lectura y descarta los valores de 
 - **Para evitar toda consulta de salidas**, usa `poll_outputs: false` y `session_keepalive_interval: 0`.
 - **Para probar el mantenimiento**, compara renovaciones e intervalos durante periodos equivalentes. Que la central conteste a la petición no demuestra que haya prolongado la sesión.
 - El intervalo de supervisión de la central (`Lcl.Mon.Interval`) y el mantenimiento de la conexión MQTT son independientes de esta opción. Poner `480` aquí no espacia las lecturas de sensores ocho minutos.
+
+## Renovación de la sesión serie
+
+Cuando la central envía `IDLE` durante una lectura normal, el complemento vuelve a identificarse con `LOGIN`. Los dos ajustes siguientes son experimentales. Solo cambian la espera antes del **primer** `LOGIN` de esa renovación. No cambian la frecuencia de lectura de la central ni solicitan salidas.
+
+| Parámetro | Predeterminado | Qué controla y cuándo cambiarlo |
+|---|---|---|
+| `adaptive_serial_renewal` | `false` | En `false` responde de inmediato. En `true`, si el aviso llega pronto, espera hasta que la última lectura válida tenga 1,6 segundos de antigüedad, con un máximo de 200 ms de espera. Es independiente de `poll_outputs` y de `session_keepalive_interval`. |
+| `renewal_pattern_extra_ms` | `0` | Entero de 0 a 200 milisegundos. Solo añade tiempo si está activa la espera adaptativa por serie y coincide el patrón descrito abajo. Con `0` se desactiva únicamente el tiempo extra. |
+
+**Ejemplo de espera adaptativa.** Si `IDLE` llega 1,5 segundos después de la última lectura, la espera base es de 100 ms. A partir de 1,6 segundos es de 0 ms. Si ya hay una orden pendiente, se omite la espera. Si llega una orden mientras se espera, el complemento lo comprueba cada 20 ms y corta la espera. La orden aún debe esperar a que el puerto quede libre.
+
+**Cuándo se suma el tiempo extra.** Se mide desde la trama de estado autenticada (`SYSTEM`) que confirmó la renovación anterior hasta la última trama `SYSTEM` autenticada antes del primer `IDLE`. Al arrancar o recuperar la conexión hace falta una renovación correcta para tener esa referencia. Si el intervalo redondeado está entre 595 720 y 595 760 ms, ambos incluidos, se aplica el tiempo extra. Se omite si a la última lectura le quedan 200 ms o menos de vigencia.
+
+La espera total solicitada nunca supera **200 ms**. Con 130 ms de espera base y 100 ms extra se solicitan 200 ms en total. El intercambio posterior con la central puede durar más. Estos ajustes no añaden esperas al arrancar, al usar TCP, al reintentar el inicio de sesión, al tramitar órdenes ni al procesar respuestas de mantenimiento.
+
+**Cómo evaluar el cambio.** Compara periodos similares sin cambiar el intervalo de la central. Activa primero solo la espera adaptativa. Si luego pruebas el tiempo extra, cambia únicamente ese valor. En `DEBUG`, `Serial renewal pattern` indica la coincidencia y el tiempo extra previsto. `Serial renewal timing` indica la espera total real. Compara los reintentos por renovación, las pausas entre lecturas y cualquier pérdida de disponibilidad. El patrón no garantiza menos reintentos. Para volver al comportamiento inicial, pon el tiempo extra en `0` y la espera adaptativa en `false`.
 
 ## Conexión MQTT y certificados
 
@@ -153,7 +173,16 @@ La tabla presupone que el canal está habilitado y que hay una lectura vigente. 
 
 **Si permites desarmar sin código, cualquier cliente que pueda publicar en el tema de órdenes puede desarmar por MQTT.** Verifica los permisos efectivos del servidor antes de habilitarlo. El código de instalador, la contraseña MQTT, el código de órdenes y la credencial HTTP tienen funciones distintas. No los reutilices.
 
-Las órdenes en cola tienen cinco segundos para comenzar su envío, incluida la espera por el puerto. El complemento no repite automáticamente una orden física fallida. Comprueba el estado real antes de repetirla. Se admiten hasta 30 solicitudes de armado o desarmado por minuto y hasta cinco comprobaciones de código por minuto, incluidas las correctas.
+Se admiten hasta 30 solicitudes de armado o desarmado por minuto y hasta cinco comprobaciones de código por minuto, incluidas las correctas.
+
+### Si caduca la sesión al armar o desarmar
+
+Las órdenes MQTT y HTTP tienen **cinco segundos desde que entran en la cola para comenzar el envío**. Ese plazo incluye la espera por el puerto y cualquier inicio de sesión previo. En una conexión serie hay dos casos.
+
+- **Antes del envío** (`IDLE before dispatch` en `INFO`). El complemento renueva la sesión y vuelve a comprobar el plazo original, la disponibilidad y si se ha solicitado la parada. Si la orden ha vencido o se ha cancelado, no la envía.
+- **Después del envío** (`IDLE after dispatch` en `INFO`). El complemento recupera la sesión para leer el estado de las particiones solicitadas. Puede reintentar el inicio de sesión, pero nunca repite la orden física.
+
+La siguiente lectura completa vuelve a publicar el estado real aunque siga igual. Así se corrige una indicación transitoria de `arming` o `disarming`. Si aparece `Alarm command not confirmed` en `WARNING`, comprueba el estado de las particiones antes de decidir si envías otra orden. Recuperar la sesión por sí solo no confirma el armado o el desarmado.
 
 ## API HTTP y HTTPS
 
@@ -176,6 +205,8 @@ La dirección local corresponde al propio contenedor. Activar la API no la publi
 
 El sensor **Última lectura correcta** avanza con cada trama de estado autenticada y válida. Las respuestas de salidas no actualizan esa hora. El sensor conserva su último valor durante una caída. El panel y las zonas pasan a no disponibles si el estado completo alcanza 15 segundos de antigüedad o falla una lectura obligatoria. Por eso puede aparecer una hora reciente y, a la vez, el panel no disponible si falló la consulta habitual de salidas.
 
+**Si se interrumpe la comunicación serie**, una lectura normal que pasa siete segundos sin recibir ningún byte deja el panel sin disponibilidad. El complemento vuelve a escuchar una vez en el mismo puerto. Si vuelve a fallar, cierra el puerto e intenta reconectar con pausas crecientes de hasta 60 segundos. Mientras el panel esté sin disponibilidad se bloquea el envío de órdenes. La recuperación exige una lectura autenticada reciente y, si `poll_outputs` está activo, la lectura de salidas.
+
 En el estado completo, `outputs: null` significa que no se han observado las salidas. `outputs: []` confirma que se leyeron y ninguna estaba activa.
 
 ## Incompatibilidades y opciones sin efecto
@@ -191,6 +222,7 @@ En el estado completo, `outputs: null` significa que no se han observado las sal
 | MQTT activo con solo uno de `mqtt_cert` y `mqtt_key` | Proporciona ambos o elimina los dos. |
 | `mqtt_discovery_max_zone` superior a `zones` | Ajusta el último número anunciado a la capacidad elegida. |
 | `session_keepalive_interval` de 1 a 59 | Usa `0` o entre `60` y `3600`. El formulario admite 1 a 59, pero la validación del complemento los rechaza, incluso si la función quedaría inactiva. |
+| `renewal_pattern_extra_ms` negativo, superior a 200 o de tipo incorrecto | Usa un entero de `0` a `200`, sin comillas, aunque la espera adaptativa esté desactivada. |
 | `command_code` igual a `login` o con formato incorrecto | Elige un código distinto de 6 a 12 dígitos o deja el campo vacío si no lo necesitas. |
 | HTTP activo con `key` ausente o inválida, o con `port` inferior a 1024 | Configura una credencial válida y un puerto permitido. |
 | HTTP activo fuera de las direcciones locales sin `ssl_cert`, o con `ssl_key` sin certificado | Usa un certificado con su clave o limita el servicio a una dirección local y retira ambos archivos de la configuración. |
@@ -202,6 +234,8 @@ También se rechazan nombres de opción desconocidos, tipos incorrectos y valore
 | Si configuras… | Resultado efectivo |
 |---|---|
 | `poll_outputs: true` o conexión TCP con un intervalo de mantenimiento positivo | No se realiza ninguna lectura adicional de mantenimiento. |
+| Conexión TCP con `adaptive_serial_renewal: true` | Se acepta la configuración. Las dos opciones de espera solo actúan por puerto serie. |
+| `adaptive_serial_renewal: false` con `renewal_pattern_extra_ms` positivo y válido | El complemento arranca e ignora el tiempo extra. |
 | `poll_outputs: false` y `trigger_from_outputs: true` | La detección por salidas queda inactiva. Se aceptan avisos externos. |
 | `poll_outputs: true` y `trigger_from_outputs: false` | Se siguen leyendo las salidas y un fallo de lectura afecta a la disponibilidad. |
 | `mqtt_tls: true` y `allow_insecure_mqtt: true` | Se sigue exigiendo TLS. No hay cambio automático a texto sin cifrar. |
@@ -247,6 +281,13 @@ allow_insecure_mqtt: true
 poll_outputs: false
 trigger_from_outputs: false
 session_keepalive_interval: 480
+```
+
+**Espera adaptativa por puerto serie**. Este bloque mantiene desactivado el tiempo extra. Para probarlo después, cambia solo `renewal_pattern_extra_ms` y sigue las [indicaciones de comparación](#renovación-de-la-sesión-serie).
+
+```yaml
+adaptive_serial_renewal: true
+renewal_pattern_extra_ms: 0
 ```
 
 **Conexión Ethernet a la central**. Sustituye el nombre y confirma el puerto de la interfaz. Este cambio no modifica la conexión a MQTT.

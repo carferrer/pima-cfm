@@ -39,6 +39,15 @@ class Error(Exception):
   pass
 
 
+def _serial_errno(exc: OSError) -> typing.Optional[int]:
+  """Only numeric OS error codes are safe to log across serial drivers."""
+  return exc.errno if type(exc.errno) is int else None
+
+
+class PollSilence(Error):
+  """An established serial poll received no bytes before its deadline."""
+
+
 class CommandCancelled(Error):
   """A pending command was cancelled before transmission."""
 
@@ -143,6 +152,9 @@ class Alarm(object):
     self._socket = None
     self._io_timeout = 2.0
     self.last_login_at = None
+    self._serial_frame_at = None
+    self._last_system_at = None
+    self._renewed_at = None
     if zones not in self._ZONES_TO_MODULE_ID:
       raise Error('Unsupported zone count.')
     if serialport is not None:
@@ -154,7 +166,8 @@ class Alarm(object):
                                       timeout=1, write_timeout=self._io_timeout)
       except (OSError, serial.SerialException) as e:
         self._channel = None
-        raise Error('Failed to connect to serial port.') from e
+        logging.warning('Serial open failed (errno=%s).', _serial_errno(e))
+        raise Error('Failed to connect to serial port.') from None
     else:
       try:
         sock = socket.create_connection((ipaddr, ipport), timeout=self._io_timeout)
@@ -176,24 +189,58 @@ class Alarm(object):
   def __exit__(self, unused_type, unused_value, unused_traceback) -> None:
     self._close()
 
-  def login(self, code: str, *, idle_received=False) -> Status:
+  @property
+  def serial_renewal_interval_ms(self) -> typing.Optional[int]:
+    """Time between the SYSTEM confirming renewal and the latest valid SYSTEM."""
+    if self._renewed_at is None or self._last_system_at is None:
+      return None
+    return round((self._last_system_at - self._renewed_at) * 1000)
+
+  def login(self, code: str, *, idle_received=False, defer_ack=False) -> Status:
+    """Only a pending serial command may take the authenticated SYSTEM reply slot."""
     if not isinstance(code, str) or not re.fullmatch(r'[0-9]{4,6}', code):
       raise Error('Invalid installer code format.')
+    self._renewed_at = None
     data = bytes([int(digit) for digit in code]).ljust(6, b'\xff')
     if not idle_received:
       self._read_message(session=True)
+    started = time.monotonic()
     self._send_message(self._Message.WRITE, self._Channel.LOGIN, data=data)
-    status = self.get_status(after_login=True)
+    renewing = idle_received and self._socket is None
+    status = self._renewal_reply(data, defer_ack=defer_ack) if renewing else self.get_status(after_login=True)
     if status.get('logged in'):
       self.last_login_at = time.monotonic()
+      if renewing:
+        self._renewed_at = self._last_system_at
+        logging.debug('Serial renewal completed in %.3f s.', self.last_login_at - started)
     return status
+
+  def _renewal_reply(self, data: bytes, *, defer_ack=False) -> Status:
+    """Wait for SYSTEM after an active serial LOGIN, never resend on timeout."""
+    for slot in range(4):
+      response = self._read_serial_status()
+      if not self._is_idle(response):
+        status = self._decode_system(response)
+        if not defer_ack or not status['logged in']:
+          self._send_message(self._Message.STATUS, self._Channel.IDLE)
+        if not status['logged in']:
+          raise Error('Serial renewal was not authenticated.')
+        return status
+      if slot == 0:
+        # A fresh CRC-checked IDLE offers a new reply slot. LOGIN replaces
+        # the ACK. Subsequent IDLEs get only ACKs, never a third LOGIN.
+        logging.debug('Serial renewal: new IDLE, retrying LOGIN once.')
+        self._send_message(self._Message.WRITE, self._Channel.LOGIN, data=data)
+      else:
+        self._send_message(self._Message.STATUS, self._Channel.IDLE)
+    raise Error('Serial renewal still idle after retry.')
 
   def _is_idle(self, response: bytes) -> bool:
     return (len(response) == 9
             and response[2:3] == self._Message.STATUS.value
             and response[3:4] == self._Channel.IDLE.value)
 
-  def _read_serial_status(self, *, probe=False) -> bytes:
+  def _read_serial_status(self, *, probe=False, active_poll=False) -> bytes:
     """Find a complete frame without losing the next header after a bad length."""
     start = time.monotonic()
     deadline = start + self._SESSION_WAIT_SECONDS
@@ -203,6 +250,7 @@ class Alarm(object):
     deadline = min(deadline, limit)
     window = bytearray()
     stamps = []
+    received = bad_crc = 0
     system_length = 4 * self._ZONES_TO_ZONE_BYTES[self._zones] + 50
     header = bytes([system_length]) + self._module_id + b'\x05\x01\x02\x00\x00'
     for _ in range(1024):
@@ -210,9 +258,11 @@ class Alarm(object):
         break
       try:
         chunk = self._channel.read(1)
-      except (OSError, serial.SerialException):
+      except (OSError, serial.SerialException) as exc:
+        logging.warning('Serial read failed (errno=%s, bytes=%d).', _serial_errno(exc), received)
         raise Error('Channel read failed.') from None
       now = time.monotonic()
+      received += len(chunk)
       if now > deadline:
         break
       if not chunk:
@@ -237,16 +287,28 @@ class Alarm(object):
           continue
         data = bytes(window[offset:-2])
         if self._crc(data) != int.from_bytes(window[-2:], 'big'):
+          bad_crc += 1
           continue
-        if offset:
-          logging.debug('Serial stream resynchronized after %d bytes.', offset)
+        discarded = received - len(data) - 2
+        if discarded:
+          logging.debug('Serial stream resynchronized after %d bytes (CRC candidates failed=%d).',
+                        discarded, bad_crc)
+        # Preserve the last byte's arrival time across decoding and the ACK.
+        self._serial_frame_at = now
         logging.debug('Received frame (%d bytes).', len(data) + 2)
         return data
+    reason = 'silence' if not received else ('bad CRC candidate' if bad_crc else 'incomplete or invalid frame')
+    logging.debug('Serial %s: %s (bytes=%d, CRC candidates failed=%d, elapsed=%.3f s).',
+                  'probe' if probe else 'status', reason, received, bad_crc, time.monotonic() - start)
     if probe:
       return b''
+    if active_poll and not received:
+      raise PollSilence('Serial status wait timed out without data.')
     raise Error('Serial status wait timed out or exceeded byte limit.')
 
-  def get_status(self, max_retries=3, *, after_login=False, poll_login=None) -> Status:
+  def get_status(self, max_retries=3, *, after_login=False, poll_login=None,
+                 claim_probe: typing.Optional[typing.Callable[[], bool]] = None,
+                 before_renewal: typing.Optional[typing.Callable[[], None]] = None) -> Status:
     """Returns the current alarm status.
 
     Args:
@@ -254,18 +316,42 @@ class Alarm(object):
         after_login: Allow the serial panel time to answer the login request.
         poll_login: Serial poll only. Renew an established session on a valid
             IDLE. An empty string keeps the original startup handshake.
+        claim_probe: For a valid, authenticated serial SYSTEM only. If claimed,
+            READ replaces IDLE and the poller must collect the reply separately.
+        before_renewal: Optional timing hook for the first LOGIN on a valid
+            serial poll IDLE. Retries keep their original response slot.
 
     Returns:
         Status dictionary containing the alarm state
     """
     serial_poll = self._socket is None and (poll_login is not None or after_login)
+    if poll_login == '':
+      # Recovery after serial silence can reuse the same open port.
+      self._renewed_at = None
     for attempt in range(max_retries):
       if serial_poll:
-        response = self._read_serial_status()
+        response = self._read_serial_status(active_poll=bool(poll_login) and attempt == 0)
         if poll_login and self._is_idle(response):
-          # This frame is already the opportunity to send LOGIN. Do not ACK
-          # it first, wait for two more IDLEs or repeat LOGIN on a lost reply.
+          if before_renewal is not None:
+            before_renewal()
           return self.login(poll_login, idle_received=True)
+        if (poll_login and claim_probe is not None
+            and response[2:4] == self._Message.STATUS.value + self._Channel.SYSTEM.value):
+          try:
+            sample = self._decode_system(response)
+          except Error:
+            # Retain the normal ACK and error handling for malformed SYSTEM.
+            pass
+          else:
+            if sample['logged in'] and claim_probe():
+              # One response per frame. Keep the write outside the retry loop's
+              # exception handler so a failed write cannot replay the request.
+              logging.debug('Serial session probe: requesting OUTPUTS once instead of IDLE.')
+              self._send_message(self._Message.READ, self._Channel.OUTPUTS,
+                                 address=b'\x00\x00', wait=False)
+            else:
+              self._send_message(self._Message.STATUS, self._Channel.IDLE)
+            return sample
       try:
         if not serial_poll:
           response = self._read_message(session=after_login)
@@ -363,26 +449,58 @@ class Alarm(object):
     flags = response[index]
     data['logged in'] = bool(flags & 1 << 0)
     data['command ack'] = bool(flags & 1 << 1)
+    if self._socket is None:
+      self._last_system_at = self._serial_frame_at if data['logged in'] else None
     return data
 
   def arm(self, mode: Arm, partitions: Partitions, *,
-          can_send: typing.Optional[typing.Callable[[], bool]] = None) -> Status:
+          can_send: typing.Optional[typing.Callable[[], bool]] = None,
+          serial_login: str = '') -> Status:
     """Arms (or disarms) the provided alarm partitions."""
     if not isinstance(mode, Arm) or not partitions or any(
         type(p) is not int or not 1 <= p <= 16 for p in partitions):
       raise Error('Invalid mode or partitions.')
-    self._read_message()
-    # The initial read can block. If the command expired meanwhile, finish
-    # the exchange with the normal idle acknowledgement, never OPEN/CLOSE.
-    if can_send is not None and not can_send():
-      self._send_message(self._Message.STATUS, self._Channel.IDLE)
-      raise CommandCancelled('Command cancelled before transmission.')
+
+    def check_dispatch():
+      if can_send is not None and not can_send():
+        self._send_message(self._Message.STATUS, self._Channel.IDLE)
+        raise CommandCancelled('Command cancelled before transmission.')
+
+    response = self._read_message()
+    if self._socket is None:
+      if self._is_idle(response):
+        check_dispatch()
+        logging.info('Serial command: IDLE before dispatch, renewing session.')
+        # Use the confirming SYSTEM for the command or its cancellation ACK.
+        # Waiting for another frame could consume the remaining deadline.
+        self.login(serial_login, idle_received=True, defer_ack=True)
+      elif not self._decode_system(response)['logged in']:
+        self._send_message(self._Message.STATUS, self._Channel.IDLE)
+        raise Error('Unauthenticated status before command.')
+    # Neither a blocking read nor a successful LOGIN extends the deadline.
+    check_dispatch()
     address = sum(1 << (p - 1) for p in partitions).to_bytes(2, byteorder='little')
     self._send_message(self._Message.OPEN if mode == Arm.DISARM else self._Message.CLOSE,
                        self._Channel.SYSTEM,
                        address=address,
                        data=mode.value)
+    if self._socket is None and serial_login:
+      return self._serial_command_reply(serial_login)
     return self.get_status()
+
+  def _serial_command_reply(self, login: str) -> Status:
+    """Read back the actual state. Never repeat an OPEN/CLOSE already sent."""
+    # As in get_status, allow one intermediate reply before SYSTEM. Handle
+    # IDLE in either slot, outside any retry loop for the physical command.
+    for _ in range(2):
+      response = self._read_serial_status()
+      if self._is_idle(response):
+        logging.info('Serial command: IDLE after dispatch, renewing session without replay.')
+        return self.login(login, idle_received=True)
+      self._send_message(self._Message.STATUS, self._Channel.IDLE)
+      if response[3:4] == self._Channel.SYSTEM.value:
+        return self._decode_system(response)
+    raise Error('Missing serial command status.')
 
   def get_zones(self) -> Zones:
     """Gets the current status of the zones."""
@@ -430,12 +548,9 @@ class Alarm(object):
       raise Error('Invalid output address.')
     return Outputs(self._parse_bytes(response[7:], one_based=False))
 
-  def probe_serial_session(self, login: str) -> typing.Optional[Status]:
-    """Try one read-only request. Only an authenticated SYSTEM can refresh state."""
-    if self._socket is not None:
-      raise Error('Session probe requires a serial connection.')
-    logging.debug('Serial session probe: requesting OUTPUTS once.')
-    self._send_message(self._Message.READ, self._Channel.OUTPUTS, address=b'\x00\x00')
+  def read_probe_reply(self, login: str) -> typing.Optional[Status]:
+    """Finish the probe after publishing the original SYSTEM at its real time."""
+    time.sleep(1)
     # Keep the serial resynchronizer. A bad length must not consume the next
     # SYSTEM. A missing reply is optional, a disconnected adapter is not.
     response = self._read_serial_status(probe=True)
@@ -447,12 +562,14 @@ class Alarm(object):
       return self.login(login, idle_received=True)
     if response[3:4] == self._Channel.SYSTEM.value:
       self._send_message(self._Message.STATUS, self._Channel.IDLE)
+      logging.debug('Serial session probe: interleaved SYSTEM, no repeat.')
       return self._decode_system(response)
     try:
       self._decode_outputs(response)
     except Error:
       logging.warning('Serial session probe: unexpected reply.')
     else:
+      self._send_message(self._Message.STATUS, self._Channel.IDLE)
       logging.debug('Serial session probe: OUTPUTS received, values discarded.')
     return None
 
@@ -523,6 +640,9 @@ class Alarm(object):
             continue
           raise Error('Incomplete frame.')
 
+        if self._socket is None:
+          # A SYSTEM can also arrive during an output read or command.
+          self._serial_frame_at = time.monotonic()
         logging.debug('Received frame (%d bytes).', len(data))
         data, crc = data[:-2], int.from_bytes(data[-2:], byteorder='big')
 
@@ -559,7 +679,7 @@ class Alarm(object):
                     message: _Message,
                     channel: _Channel,
                     address: bytes = b'',
-                    data: bytes = b'') -> None:
+                    data: bytes = b'', *, wait: bool = True) -> None:
     output = b''.join(
         (self._module_id, message.value, channel.value, bytes([len(address)]), address, data))
     output = bytes([len(output)]) + output
@@ -569,10 +689,13 @@ class Alarm(object):
       if self._socket is not None:
         self._socket.sendall(output)
       elif self._channel.write(output) != len(output):
+        logging.warning('Incomplete serial write.')
         raise Error('Incomplete channel write.')
-    except (OSError, serial.SerialException):
+    except (OSError, serial.SerialException) as exc:
+      if self._socket is None:
+        logging.warning('Serial write failed (errno=%s).', _serial_errno(exc))
       raise Error('Channel write failed.') from None
-    if message != self._Message.STATUS:
+    if wait and message != self._Message.STATUS:
       time.sleep(1)
 
   @staticmethod

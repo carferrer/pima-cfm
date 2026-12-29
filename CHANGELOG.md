@@ -1,3 +1,63 @@
+# Versión 2026.12.29
+
+- Si la central envía IDLE antes de una orden por puerto serie, el complemento
+  renueva la sesión y vuelve a comprobar que puede enviarla dentro del plazo
+  original de cinco segundos.
+- Si llega IDLE después del envío, recupera la sesión y comprueba el estado
+  de las particiones solicitadas sin repetir el armado ni el desarmado.
+- Vuelve a publicar el estado real aunque siga igual para corregir indicaciones
+  transitorias de armado o desarmado. El registro distingue las dos fases de
+  la renovación y avisa si el estado solicitado sigue sin confirmarse.
+- No requiere cambios de configuración.
+
+# Versión 2026.12.27
+
+- Añade `renewal_pattern_extra_ms`, una prueba opcional para la renovación
+  serie con espera adaptativa. El valor predeterminado es 0 y conserva el
+  comportamiento de la versión anterior.
+- La espera adicional solo se aplica al primer LOGIN si entre la lectura
+  que confirmó la renovación anterior y la última lectura válida han pasado
+  entre 595,720 y 595,760 segundos. La espera total solicitada sigue limitada
+  a 200 ms. Las órdenes pendientes mantienen la prioridad.
+- El registro DEBUG muestra las coincidencias y el tiempo adicional previsto.
+  Queda por comprobar en la central si disminuyen los reintentos.
+
+# Versión 2026.12.21
+
+- Añade `adaptive_serial_renewal`, una opción experimental desactivada por
+  defecto. Si llega una trama IDLE antes de 1,6 s desde la última lectura
+  correcta, permite esperar hasta 200 ms antes del primer LOGIN serie.
+- Las órdenes pendientes tienen prioridad sobre la espera. Se conserva el
+  único reintento al recibir otra trama IDLE válida. El registro DEBUG
+  indica la antigüedad de la lectura y la espera aplicada.
+- No requiere cambios de configuración. Queda por comprobar en la central
+  si la espera reduce los reintentos.
+
+# Versión 2026.12.20.04
+
+- Distingue en DEBUG el silencio del puerto, las tramas incompletas o
+  inválidas y los posibles fallos de CRC. Registra los fallos de apertura,
+  lectura y escritura sin mostrar tramas ni credenciales.
+- Tras el primer silencio en una sesión serie activa, marca el panel como
+  no disponible y escucha una vez más sin cerrar el puerto. Si persiste
+  el silencio, vuelve a abrirlo con esperas progresivas.
+- Durante la renovación serie, permite un único reintento anticipado de
+  LOGIN al recibir otra trama IDLE válida. La mejora de tiempo depende
+  de la respuesta de la central y queda pendiente de validación real.
+- No requiere cambios de configuración.
+
+# Versión 2026.12.20.03
+
+- Cambia el mantenimiento experimental de la sesión serie. Cuando vence el
+  intervalo, la petición de lectura de salidas sustituye a la confirmación
+  de una trama de estado válida y autenticada. Se descartan los valores de
+  las salidas y se siguen procesando los estados intermedios.
+- Conserva la prioridad de las órdenes pendientes y la renovación habitual.
+  No requiere cambios de configuración. El valor predeterminado de
+  `session_keepalive_interval` sigue siendo `0`.
+- Añade pruebas de la secuencia de tramas y de fallos de comunicación.
+  Queda pendiente comprobar en una central real si se prolonga la sesión.
+
 # Versión 2026.12.20.02 (experimental)
 
 - Añade `session_keepalive_interval`, desactivado por defecto. Permite

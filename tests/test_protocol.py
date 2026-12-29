@@ -12,6 +12,7 @@ def alarm(monkeypatch):
     obj._channel = Mock()
     obj._socket = None
     obj._io_timeout = 2
+    obj._serial_frame_at = None
     obj._module_id = b'\x0d'
     obj._zones = 32
     obj._crc = crcmod.mkCrcFun(0x18005, rev=True, initCrc=0, xorOut=0)
