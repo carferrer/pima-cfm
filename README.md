@@ -1,5 +1,7 @@
 # Home Assistant Add-on: PIMA Alarms
 
+**[Guía de configuración en español](docs/CONFIGURACION.md)** · Parámetros, valores predeterminados, incompatibilidades y ejemplos de configuración.
+
 ![Supports amd64 Architecture][amd64-shield] 
 
 ## About

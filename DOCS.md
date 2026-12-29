@@ -1,5 +1,7 @@
 # PIMA Alarms for Home Assistant
 
+**[Guía completa de configuración en español](docs/CONFIGURACION.md)** · Incluye las combinaciones admitidas, los ajustes que impiden arrancar y ejemplos en YAML.
+
 Connect a PIMA Hunter Pro (32, 96 or 144 zones) through the PIMA serial
 home-automation interface or the legacy Ethernet interface.
 
