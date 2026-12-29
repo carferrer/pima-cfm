@@ -42,7 +42,7 @@ import paho.mqtt.client as mqtt
 import pima
 from pima_config import Settings, load_settings
 
-VERSION = '2026.12.27'
+VERSION = '2026.12.29'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
@@ -162,12 +162,13 @@ def command_worker():
         try:
             deadline = created + COMMAND_TTL
             if time.monotonic() >= deadline:
-                logging.warning('Expired queued command discarded.')
-                continue
+                raise pima.CommandCancelled('Expired in queue.')
             if _pima_server is not None:
-                # The queue, lock and initial protocol read share one deadline.
+                # Queue, lock, initial read and any pre-dispatch LOGIN share one deadline.
                 _pima_server.arm(mode, parts, deadline=deadline)
         except pima.CommandCancelled:
+            if _pima_server is not None:
+                _pima_server.request_status_refresh()
             logging.warning('Command expired or cancelled before transmission.')
         except pima.Error:
             logging.warning('Alarm command failed; it was not retried.')
@@ -188,6 +189,7 @@ class AlarmServer(threading.Thread):
         self._zones = None
         self._last_read = None
         self._online = None
+        self._refresh_status = False
         self._halt = threading.Event()
 
     def stop(self):
@@ -242,6 +244,12 @@ class AlarmServer(threading.Thread):
                 raise pima.Error('Alarm status unavailable.')
             return copy.deepcopy(self._status)
 
+    def request_status_refresh(self):
+        # A transient arming/disarming message may have replaced the last
+        # published mode. Only a fresh, complete sample can supersede it.
+        with self._status_lock:
+            self._refresh_status = True
+
     def _set_status(self, status, outputs, sampled_at=None):
         if not status.get('logged in') or 'partitions' not in status:
             raise pima.Error('Unauthenticated or incomplete alarm status.')
@@ -261,8 +269,9 @@ class AlarmServer(threading.Thread):
             # Restore even unchanged zones before declaring the panel online.
             if self._online is False and self._zones is not None:
                 mqtt_publish_zones(self._zones)
-            if changed:
+            if changed or self._refresh_status:
                 mqtt_publish_status(status)
+                self._refresh_status = False
             self._availability(True)
 
     def _process_status(self, status):
@@ -422,10 +431,16 @@ class AlarmServer(threading.Thread):
         try:
             if not can_send():
                 raise pima.CommandCancelled('Command no longer valid.')
-            status = self._alarm.arm(mode, parts, can_send=can_send)
+            status = self._alarm.arm(mode, parts, can_send=can_send, serial_login=_settings.login)
+            self.request_status_refresh()
             self._process_status(status)
             self._probe_anchor = time.monotonic()
-            return self.get_status()
+            actual = self.get_status()
+            if not all(actual['partitions'].get(p) == mode.name.lower() for p in parts):
+                logging.warning('Alarm command not confirmed by the latest status. No command replay.')
+            else:
+                logging.debug('Alarm command target confirmed by the latest status.')
+            return actual
         except pima.CommandCancelled:
             # No physical command was sent. Keep a healthy session intact.
             raise
