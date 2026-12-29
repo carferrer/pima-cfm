@@ -1,4 +1,4 @@
-# Pendiente de publicación
+# Versión 2026.12.29
 
 - Si la central envía IDLE antes de una orden por puerto serie, el complemento
   renueva la sesión y vuelve a comprobar que puede enviarla dentro del plazo
