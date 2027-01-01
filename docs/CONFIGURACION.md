@@ -182,7 +182,13 @@ Las órdenes MQTT y HTTP tienen **cinco segundos desde que entran en la cola par
 - **Antes del envío** (`IDLE before dispatch` en `INFO`). El complemento renueva la sesión y vuelve a comprobar el plazo original, la disponibilidad y si se ha solicitado la parada. Si la orden ha vencido o se ha cancelado, no la envía.
 - **Después del envío** (`IDLE after dispatch` en `INFO`). El complemento recupera la sesión para leer el estado de las particiones solicitadas. Puede reintentar el inicio de sesión, pero nunca repite la orden física.
 
-La siguiente lectura completa vuelve a publicar el estado real aunque siga igual. Así se corrige una indicación transitoria de `arming` o `disarming`. Si aparece `Alarm command not confirmed` en `WARNING`, comprueba el estado de las particiones antes de decidir si envías otra orden. Recuperar la sesión por sí solo no confirma el armado o el desarmado.
+### Cómo se confirma el armado o el desarmado
+
+El complemento comprueba todas las particiones solicitadas en la primera respuesta completa y autenticada. Si alguna todavía muestra otro modo, aprovecha las lecturas normales durante **hasta seis segundos adicionales**. El plazo de envío de cinco segundos se mantiene. No hay consultas adicionales, el puerto queda libre entre lecturas y la orden nunca se reenvía. Una nueva orden sustituye la comprobación anterior.
+
+Al armar la partición 1, si la central repite el estado anterior o solo cambia el acuse de recibo, se aplaza esa publicación para conservar la indicación transitoria `arming`. Cualquier cambio de particiones, zonas, fallos o salidas se sigue publicando de inmediato. Al pedir un desarmado o reconectar MQTT se publica el estado real disponible. Se mantienen las reglas de `triggered`, las lecturas obligatorias de salidas, la disponibilidad y el sensor de última lectura.
+
+Si vence el plazo o se pierde la comunicación, aparece `Alarm command not confirmed` en `WARNING`. La siguiente lectura completa actualiza el panel aunque el modo siga igual. Comprueba el estado de las particiones antes de decidir si envías otra orden. Ni el inicio de sesión ni el acuse de recibo bastan para confirmar el modo.
 
 ## API HTTP y HTTPS
 

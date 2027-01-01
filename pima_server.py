@@ -25,6 +25,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 import argparse
 from collections import deque
 import copy
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import hmac
@@ -46,6 +47,7 @@ VERSION = '2026.12.29'
 MAX_PAYLOAD = 4096
 STATUS_TTL = 15
 COMMAND_TTL = 5
+CONFIRMATION_TIMEOUT = 6
 RENEWAL_TARGET_SECONDS = 1.6
 RENEWAL_MAX_WAIT = 0.2
 RENEWAL_PATTERN_MS = 595_740
@@ -176,6 +178,26 @@ def command_worker():
             _commands.task_done()
 
 
+@dataclass(frozen=True)
+class _Confirmation:
+    mode: pima.Arm
+    parts: frozenset[int]
+    deadline: float
+
+    def matches(self, status):
+        return all(status['partitions'].get(p) == self.mode.name.lower() for p in self.parts)
+
+    def defer_duplicate(self, previous, status):
+        # HA displays partition 1. Keep a transient 'arming' indication only
+        # while that partition is still waiting for its requested arm mode.
+        if (self.mode == pima.Arm.DISARM or 1 not in self.parts
+                or status['partitions'].get(1) == self.mode.name.lower()):
+            return False
+        # An ACK alone says nothing about the actual partition mode. Any
+        # other change (including a disarm, fault or siren) must go through.
+        return (previous | {'command ack': None}) == (status | {'command ack': None})
+
+
 class AlarmServer(threading.Thread):
     def __init__(self):
         super().__init__(name='PIMA poller', daemon=True)
@@ -190,6 +212,7 @@ class AlarmServer(threading.Thread):
         self._last_read = None
         self._online = None
         self._refresh_status = False
+        self._pending = None
         self._halt = threading.Event()
 
     def stop(self):
@@ -212,6 +235,7 @@ class AlarmServer(threading.Thread):
 
     def _invalidate(self):
         with self._status_lock:
+            self._fail_confirmation()
             self._status = self._zones = None
             self._last_success = 0
             self._availability(False)
@@ -219,7 +243,12 @@ class AlarmServer(threading.Thread):
     def check_availability(self):
         with self._status_lock:
             if not self._fresh():
+                self._fail_confirmation()
                 self._availability(False)
+            else:
+                # Never overwrite an external event with a cached snapshot.
+                # The next complete reading will clear any deferred refresh.
+                self._expire_confirmation()
 
     def republish(self):
         """Serialize MQTT reconnects with polling. Never timestamp a cached sample anew."""
@@ -248,9 +277,34 @@ class AlarmServer(threading.Thread):
         # A transient arming/disarming message may have replaced the last
         # published mode. Only a fresh, complete sample can supersede it.
         with self._status_lock:
+            self._expire_confirmation()
+            self._pending = None
             self._refresh_status = True
 
-    def _set_status(self, status, outputs, sampled_at=None):
+    def _fail_confirmation(self, reason='status unavailable'):
+        # All confirmation state is protected by _status_lock.
+        if self._pending:
+            self._pending = None
+            logging.warning('Alarm command not confirmed (%s). No command replay.', reason)
+
+    def _expire_confirmation(self):
+        if self._pending and time.monotonic() >= self._pending.deadline:
+            self._fail_confirmation('timeout')
+
+    def _check_confirmation(self, command):
+        self._expire_confirmation()
+        if command is not None:
+            mode, parts = command
+            self._pending = _Confirmation(mode, frozenset(parts), time.monotonic() + CONFIRMATION_TIMEOUT)
+        if not self._pending:
+            return
+        if self._pending.matches(self._status):
+            self._pending = None
+            logging.debug('Alarm command target confirmed by the latest status.')
+        elif command is not None:
+            logging.debug('Alarm command awaiting confirmation from normal polling.')
+
+    def _set_status(self, status, outputs, sampled_at=None, *, command=None):
         if not status.get('logged in') or 'partitions' not in status:
             raise pima.Error('Unauthenticated or incomplete alarm status.')
         if outputs is None and _settings.poll_outputs:
@@ -259,22 +313,29 @@ class AlarmServer(threading.Thread):
         # A skipped read is unknown. An empty set means a verified all-off sample.
         status['outputs'] = None if outputs is None else set(outputs)
         with self._status_lock:
-            changed = not self._fresh() or self._status != status
+            previous = self._status if self._fresh() else None
+            if previous is None:
+                self._fail_confirmation()
             self._status = status
             self._last_success = time.monotonic() if sampled_at is None else sampled_at
             if not self._fresh():
+                self._fail_confirmation()
                 self._availability(False)
                 return
+            self._check_confirmation(command)
             # A broker may have restarted while the previous sample was stale.
             # Restore even unchanged zones before declaring the panel online.
             if self._online is False and self._zones is not None:
                 mqtt_publish_zones(self._zones)
-            if changed or self._refresh_status:
+            if (self._refresh_status and self._pending and self._online and previous is not None
+                    and self._pending.defer_duplicate(previous, status)):
+                return
+            if previous != status or self._refresh_status:
                 mqtt_publish_status(status)
                 self._refresh_status = False
             self._availability(True)
 
-    def _process_status(self, status):
+    def _process_status(self, status, *, command=None):
         # Never combine new zones with guessed or cached siren bits. The two
         # zone entities can update independently of the complete panel snapshot.
         def observe(sample):
@@ -295,7 +356,7 @@ class AlarmServer(threading.Thread):
         sampled_at = None
         observe(status)
         outputs = self._alarm.get_outputs(on_status=observe) if _settings.poll_outputs else None
-        self._set_status(status, outputs, sampled_at)
+        self._set_status(status, outputs, sampled_at, command=command)
 
     def _poll(self):
         if self._alarm is None:
@@ -431,16 +492,13 @@ class AlarmServer(threading.Thread):
         try:
             if not can_send():
                 raise pima.CommandCancelled('Command no longer valid.')
-            status = self._alarm.arm(mode, parts, can_send=can_send, serial_login=_settings.login)
+            # Supersede any previous target before touching the port. Never hold
+            # the command worker or the port open to wait for a later poll.
             self.request_status_refresh()
-            self._process_status(status)
+            status = self._alarm.arm(mode, parts, can_send=can_send, serial_login=_settings.login)
+            self._process_status(status, command=(mode, parts))
             self._probe_anchor = time.monotonic()
-            actual = self.get_status()
-            if not all(actual['partitions'].get(p) == mode.name.lower() for p in parts):
-                logging.warning('Alarm command not confirmed by the latest status. No command replay.')
-            else:
-                logging.debug('Alarm command target confirmed by the latest status.')
-            return actual
+            return self.get_status()
         except pima.CommandCancelled:
             # No physical command was sent. Keep a healthy session intact.
             raise

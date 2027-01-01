@@ -62,10 +62,12 @@ def rig(monkeypatch, request):
         msg = bytes([len(body)]) + body
         return msg + alarm._crc(msg).to_bytes(2, 'big')
 
-    def system(opened=0, alarming=0, authenticated=True, mode=1):
+    def system(opened=0, alarming=0, authenticated=True, mode=1, ack=False):
         stride = alarm._ZONES_TO_ZONE_BYTES[count]
         data = bytearray(4 * stride + 44)
         data[0], data[stride], data[4 * stride], data[-1] = opened, alarming, mode, int(authenticated)
+        if ack:
+            data[-1] |= 2
         return frame(5, 1, data)
 
     def outputs(bits=0, kind=15):
@@ -1529,7 +1531,7 @@ def test_serial_idle_before_command_uses_authenticated_reply_slot(rig, mode, phy
 @pytest.mark.parametrize('mode,physical', [(pima.Arm.HOME2, CLOSE), (pima.Arm.DISARM, OPEN)])
 @pytest.mark.parametrize('confirmed', [False, True])
 @pytest.mark.parametrize('intermediate', [False, True])
-def test_serial_idle_after_command_publishes_actual_state_without_replay(
+def test_serial_idle_after_command_checks_actual_state_without_replay(
         rig, mode, physical, confirmed, intermediate, caplog):
     r = rig
     server._settings.poll_outputs = False
@@ -1547,11 +1549,19 @@ def test_serial_idle_after_command_publishes_actual_state_without_replay(
     assert pima.time.monotonic() > server.COMMAND_TTL
     assert r.values('send') == [ACK, physical] + [ACK] * intermediate + [LOGIN, LOGIN, ACK]
     assert result['partitions'][1] == actual.name.lower()
-    assert [s['partitions']['1'] for s in r.values('lab/status')] == ['home1', actual.name.lower()]
+    published = ['home1']
+    if confirmed or mode == pima.Arm.DISARM:
+        published.append(actual.name.lower())
+    assert [s['partitions']['1'] for s in r.values('lab/status')] == published
     assert len(r.values('lab/last_success')) == 2
     assert r.values('lab/LWT') == ['online']
     assert 'IDLE after dispatch' in caplog.text
+    assert 'not confirmed' not in caplog.text
+    assert ('target confirmed' in caplog.text) == confirmed
+    r.advance(server.CONFIRMATION_TIMEOUT)
+    r.bridge.check_availability()
     assert ('not confirmed' in caplog.text) == (not confirmed)
+    assert r.values('send').count(physical) == 1
     assert server._settings.login not in caplog.text
 
 
@@ -1662,8 +1672,189 @@ def test_serial_command_confirmation_requires_all_requested_partitions(rig, capl
     result = r.bridge.arm(pima.Arm.HOME2, {1, 16})
     assert result['partitions'][1] == 'home2'
     assert result['partitions'][16] == 'disarm'
+    assert 'not confirmed' not in caplog.text
+    assert r.values('lab/status')[-1]['partitions']['1'] == 'home2'
+    r.advance(server.CONFIRMATION_TIMEOUT)
+    r.bridge.check_availability()
     assert 'not confirmed' in caplog.text
     assert r.values('send') == [ACK, CLOSE, LOGIN, ACK]
+
+
+def pending_arm(r, previous=0, target=pima.Arm.HOME1, *, ack=False):
+    """Dispatch once and receive the old mode in a valid SYSTEM reply."""
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    r.feed(r.system(mode=previous), r.system(mode=previous), r.system(mode=previous, ack=ack))
+    r.bridge._poll()
+    before = r.bridge.get_status()
+    r.events.clear()
+    actual = r.bridge.arm(target, {1})
+    assert actual['partitions'] == before['partitions']
+    assert actual == r.bridge.get_status()
+    assert r.values('send') == [CLOSE, ACK]
+    assert not r.bridge._alarm_lock.locked()
+    assert not r.values('lab/status')
+    assert len(r.values('lab/last_success')) == 1
+    assert r.bridge.is_available()
+
+
+@pytest.mark.parametrize('previous,target,delay', [
+    (2, pima.Arm.HOME2, 4.81), (0, pima.Arm.HOME1, 4.56),
+    (0, pima.Arm.HOME1, 2.69), (0, pima.Arm.HOME1, 2.12),
+])
+def test_next_normal_read_confirms_arm_without_replay_or_mode_bounce(
+        rig, caplog, previous, target, delay):
+    caplog.set_level('DEBUG')
+    pending_arm(rig, previous, target, ack=True)
+    assert 'awaiting confirmation' in caplog.text
+    assert 'target confirmed' not in caplog.text
+    rig.advance(delay)
+    rig.feed(rig.system(mode=target.value[0]))
+    rig.bridge._poll()
+    assert rig.values('send') == [CLOSE, ACK, ACK]
+    assert [s['partitions']['1'] for s in rig.values('lab/status')] == [target.name.lower()]
+    assert len(rig.values('lab/last_success')) == 2
+    rig.advance(6)
+    rig.bridge.check_availability()
+    assert caplog.text.count('target confirmed') == 1
+    assert 'not confirmed' not in caplog.text
+
+
+@pytest.mark.parametrize('last_mode', [0, 2])
+def test_late_poll_cannot_extend_or_reopen_confirmation(rig, caplog, last_mode):
+    caplog.set_level('DEBUG')
+    pending_arm(rig)
+    rig.feed(rig.system(mode=0, ack=True), rig.system(mode=last_mode))
+    rig.advance(5.9)
+    rig.bridge._poll()
+    assert not rig.values('lab/status')
+    assert 'not confirmed' not in caplog.text
+    rig.advance(0.2)
+    rig.bridge._poll()
+    rig.bridge.check_availability()
+    assert caplog.text.count('not confirmed') == 1
+    assert 'target confirmed' not in caplog.text
+    assert rig.values('send') == [CLOSE, ACK, ACK, ACK]
+    assert [s['partitions']['1'] for s in rig.values('lab/status')] == [
+        'home1' if last_mode else 'disarm']
+
+
+def test_confirmation_watchdog_expires_once_without_refreshing_reading(rig, caplog):
+    pending_arm(rig)
+    rig.advance(6)
+    rig.bridge.check_availability()
+    rig.bridge.check_availability()
+    assert caplog.text.count('not confirmed') == 1
+    assert len(rig.values('lab/last_success')) == 1
+    assert not rig.values('lab/status')
+    assert rig.values('send') == [CLOSE, ACK]
+    rig.advance(server.STATUS_TTL - 6)
+    rig.bridge.check_availability()
+    assert rig.values('lab/LWT') == ['offline']
+    assert caplog.text.count('not confirmed') == 1
+
+
+def test_timeout_refreshes_unchanged_mode_on_next_real_sample_only(rig, caplog):
+    pending_arm(rig)
+    rig.advance(6)
+    rig.bridge.check_availability()
+    assert not rig.values('lab/status')
+    rig.feed(rig.system(mode=0), rig.system(mode=0))
+    rig.bridge._poll()
+    rig.bridge._poll()
+    assert [s['partitions']['1'] for s in rig.values('lab/status')] == ['disarm']
+    assert caplog.text.count('not confirmed (timeout)') == 1
+    assert rig.values('send') == [CLOSE, ACK, ACK, ACK]
+
+
+def test_disarm_confirms_on_second_poll_without_resending(rig, caplog):
+    caplog.set_level('DEBUG')
+    server._settings.poll_outputs = False
+    server._settings.login = '0123'
+    rig.feed(rig.system(), rig.system(), rig.system(), rig.system(), rig.system(mode=0))
+    rig.bridge._poll()
+    rig.bridge.arm(pima.Arm.DISARM, {1})
+    rig.advance(2)
+    rig.bridge._poll()
+    assert 'target confirmed' not in caplog.text
+    rig.advance(2)
+    rig.bridge._poll()
+    assert caplog.text.count('target confirmed') == 1
+    assert 'not confirmed' not in caplog.text
+    assert rig.values('lab/status')[-1]['partitions']['1'] == 'disarm'
+    assert rig.values('send') == [ACK, OPEN, ACK, ACK, ACK]
+
+
+def test_pending_arm_reconnect_republishes_actual_mode_without_confirming(rig, caplog):
+    caplog.set_level('DEBUG')
+    pending_arm(rig)
+    rig.reconnect()
+    assert rig.values('lab/status')[-1]['partitions']['1'] == 'disarm'
+    assert 'target confirmed' not in caplog.text
+    rig.feed(rig.system(mode=2))
+    rig.bridge._poll()
+    assert caplog.text.count('target confirmed') == 1
+    assert rig.values('lab/status')[-1]['partitions']['1'] == 'home1'
+    assert rig.values('send') == [CLOSE, ACK, ACK]
+
+
+def test_disarm_supersedes_pending_arm_even_if_already_disarmed(rig, caplog):
+    caplog.set_level('DEBUG')
+    pending_arm(rig)
+    rig.feed(rig.system(mode=0), rig.system(mode=0))
+    rig.bridge.arm(pima.Arm.DISARM, {1})
+    rig.advance(6)
+    rig.bridge.check_availability()
+    assert rig.values('send') == [CLOSE, ACK, OPEN, ACK]
+    assert [s['partitions']['1'] for s in rig.values('lab/status')] == ['disarm']
+    assert caplog.text.count('target confirmed') == 1
+    assert 'not confirmed' not in caplog.text
+
+
+def test_pending_arm_never_hides_a_real_disarm_or_sensor_change(rig, caplog):
+    pending_arm(rig, previous=2, target=pima.Arm.HOME2)
+    rig.feed(rig.system(mode=2, opened=1, alarming=1), rig.system(mode=0))
+    rig.bridge._poll()
+    assert rig.values('lab/zones')[-1] == {'open zones': [1], 'alarmed zones': [1]}
+    rig.bridge._poll()
+    assert [s['partitions']['1'] for s in rig.values('lab/status')] == ['home1', 'disarm']
+    assert len(rig.values('lab/last_success')) == 3
+    assert rig.values('send') == [CLOSE, ACK, ACK, ACK]
+    rig.advance(6)
+    rig.bridge.check_availability()
+    assert 'not confirmed' in caplog.text
+    assert len(rig.values('lab/status')) == 2
+
+
+def test_confirmation_requires_complete_status_and_forwards_sirens(rig, caplog):
+    caplog.set_level('DEBUG')
+    config = panel_config(rig)
+    rig.feed(rig.system(mode=0), rig.outputs(), rig.system(mode=0), rig.system(mode=0),
+             rig.outputs(1), rig.system(mode=2), rig.system(mode=0), rig.outputs(1))
+    rig.bridge._poll()
+    rig.bridge.arm(pima.Arm.HOME1, {1})
+    assert render_panel(config, rig.values('lab/status')[-1]) == 'triggered'
+    rig.bridge._poll()
+    assert 'target confirmed' not in caplog.text
+    rig.feed(rig.system(mode=2), rig.outputs())
+    rig.bridge._poll()
+    assert render_panel(config, rig.values('lab/status')[-1]) == 'armed_home'
+    assert caplog.text.count('target confirmed') == 1
+    assert rig.values('send').count(CLOSE) == 1
+
+
+def test_pending_confirmation_does_not_survive_loss_of_session(rig, caplog):
+    caplog.set_level('DEBUG')
+    pending_arm(rig)
+    rig.bridge._invalidate()
+    assert rig.values('lab/LWT') == ['offline']
+    assert not rig.values('lab/status')
+    rig.feed(rig.system(mode=2))
+    rig.bridge._poll()
+    assert rig.values('lab/LWT') == ['offline', 'online']
+    assert caplog.text.count('not confirmed') == 1
+    assert 'target confirmed' not in caplog.text
+    assert rig.values('send').count(CLOSE) == 1
 
 
 def test_expired_queued_command_refreshes_only_on_next_complete_sample(queued):

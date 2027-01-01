@@ -135,15 +135,26 @@ needed before transmission. The same rules apply to MQTT and HTTP.
 - If IDLE arrives after dispatch, the bridge renews to read the actual
   state. It never repeats the physical command. A new valid IDLE may allow
   one additional LOGIN. This exchange skips the adaptive polling delay.
-- When a requested mode is still unconfirmed on any requested partition,
-  check the actual panel state before deciding whether to send a new request.
-  A successful login alone does not confirm the command.
 
-The next complete reading republishes the panel status even if unchanged,
-so a temporary `arming` or `disarming` indication can clear. Required output
-reads and the normal availability checks still apply. Look for
-`IDLE before dispatch` or `IDLE after dispatch` at INFO level and
-`Alarm command not confirmed` at WARNING level.
+### Confirming arm and disarm commands
+
+The bridge checks all requested partitions in the first complete, authenticated
+reply. If any still show another mode, it checks normal readings for up to six
+more seconds. This adds no queries, holds no port lock between readings and
+never repeats the command. A new command supersedes the previous check.
+Neither a login nor a command acknowledgement alone confirms the mode.
+
+When arming partition 1, an unchanged snapshot (even with a different command
+acknowledgement) can wait so it does not replace a temporary `arming` indication.
+Changes to partitions, zones, faults or outputs still go through immediately.
+Disarm requests and MQTT reconnects always report the actual available state.
+The bridge never invents an armed state. The rules for `triggered`, required
+outputs, availability and the last successful reading stay the same.
+
+If the check times out or the status becomes unavailable, look for
+`Alarm command not confirmed` at WARNING level. The next complete reading
+clears any deferred status update, even if the mode is unchanged. Check the
+panel before deciding whether to send another command.
 
 ### Readings and availability
 
