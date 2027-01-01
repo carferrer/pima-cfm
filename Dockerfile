@@ -8,7 +8,7 @@ RUN python -m pip install --no-cache-dir setuptools==80.9.0 wheel==0.45.1 \
        --target=/dependencies -r requirements.txt
 
 FROM python:3.15-slim@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a
-ARG BUILD_VERSION=2026.12.29
+ARG BUILD_VERSION=2027.01.01
 LABEL io.hass.version="$BUILD_VERSION" io.hass.type="addon" io.hass.arch="aarch64|amd64"
 RUN groupadd --system pima && useradd --system --gid pima --no-create-home pima
 COPY --from=dependencies /dependencies /opt/python

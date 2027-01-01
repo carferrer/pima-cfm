@@ -1,3 +1,12 @@
+# Versión 2027.01.01
+
+- Confirma el armado y el desarmado con las lecturas normales durante hasta seis segundos adicionales, sin reenviar la orden ni realizar consultas extra.
+- Evita que una respuesta duplicada interrumpa la indicación de armado en Home Assistant. Los cambios reales de estado y las alarmas siguen teniendo prioridad.
+- Avisa si vence el plazo de confirmación o se pierde la comunicación.
+- Actualiza la base del complemento a Python 3.15 e incorpora la guía de configuración en español y las mejoras de mantenimiento.
+
+Se mantienen las entidades MQTT y la configuración existente.
+
 # Versión 2026.12.29
 
 - Si la central envía IDLE antes de una orden por puerto serie, el complemento
